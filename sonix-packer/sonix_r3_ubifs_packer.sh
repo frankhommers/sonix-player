@@ -91,6 +91,10 @@ install -d -m 0755 -o 0 -g 0 "$S/ui_data"
 install -d -m 0755 -o 0 -g 0 "$S/var/empty"
 install -m 0755 -o 0 -g 0 "$PLAYER_BIN" "$S/usr/bin/sonix_player"
 install -m 0755 -o 0 -g 0 "$R3_ASSETS/ui_data/player" "$S/ui_data/player"
+if [ -f "$SCRIPT_DIR/assets/R3PII/etc/ssl/cert.pem" ]; then
+	install -d -m 0755 -o 0 -g 0 "$S/etc/ssl"
+	install -m 0644 -o 0 -g 0 "$SCRIPT_DIR/assets/R3PII/etc/ssl/cert.pem" "$S/etc/ssl/cert.pem"
+fi
 if [ -n "${R3_SYSLIBS_DIR:-}" ] && [ -d "$R3_SYSLIBS_DIR" ]; then
 	for so in libfdk-aac.so.2 libcrypto.so.1.1 libssl.so.1.1 libsndfile.so.1; do
 		if [ -f "$R3_SYSLIBS_DIR/$so" ]; then
