@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // The slice of libsndfile's interface used here, restated so nothing has to be
 // installed to build -- the same rules aacdec.c follows:
@@ -92,6 +93,18 @@ static void load_once(void) {
 	for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]) && !lib_handle; i++) {
 		lib_handle = dlopen(NAMES[i], RTLD_NOW | RTLD_LOCAL);
 	}
+#ifndef HOST_BUILD
+	if (!lib_handle) {
+		const char *sd = "/mnt/sd_0/.local/lib/libsndfile.so.1";
+		const char *tmp = "/tmp/sonix_lib/libsndfile.so.1";
+		if (access(tmp, R_OK) != 0 && access(sd, R_OK) == 0) {
+			(void)system("mkdir -p /tmp/sonix_lib && cp -f /mnt/sd_0/.local/lib/libsndfile.so.1 /tmp/sonix_lib/");
+		}
+		if (access(tmp, R_OK) == 0) {
+			lib_handle = dlopen(tmp, RTLD_NOW | RTLD_LOCAL);
+		}
+	}
+#endif
 	if (!lib_handle) {
 		snprintf(last_error, sizeof(last_error), "libsndfile not found: %s", dlerror());
 		return;

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // The slice of libfdk-aac's interface used here, restated so nothing has to be
 // installed to build. The rules this declaration set obeys:
@@ -87,6 +88,20 @@ bool aacdec_available(void) {
 	for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]) && !lib_handle; i++) {
 		lib_handle = dlopen(NAMES[i], RTLD_NOW | RTLD_LOCAL);
 	}
+#ifndef HOST_BUILD
+	if (!lib_handle) {
+		// Dev fallback for devices whose stock rootfs lacks libfdk-aac: stage from
+		// SD into /tmp so /mnt/sd_0 is never held busy for USB mass storage.
+		const char *sd = "/mnt/sd_0/.local/lib/libfdk-aac.so.2";
+		const char *tmp = "/tmp/sonix_lib/libfdk-aac.so.2";
+		if (access(tmp, R_OK) != 0 && access(sd, R_OK) == 0) {
+			(void)system("mkdir -p /tmp/sonix_lib && cp -f /mnt/sd_0/.local/lib/libfdk-aac.so.2 /tmp/sonix_lib/");
+		}
+		if (access(tmp, R_OK) == 0) {
+			lib_handle = dlopen(tmp, RTLD_NOW | RTLD_LOCAL);
+		}
+	}
+#endif
 	if (!lib_handle) {
 		snprintf(last_error, sizeof(last_error), "libfdk-aac not found on the device");
 		pthread_mutex_unlock(&load_lock);

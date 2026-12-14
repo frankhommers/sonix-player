@@ -91,6 +91,13 @@ install -d -m 0755 -o 0 -g 0 "$S/ui_data"
 install -d -m 0755 -o 0 -g 0 "$S/var/empty"
 install -m 0755 -o 0 -g 0 "$PLAYER_BIN" "$S/usr/bin/sonix_player"
 install -m 0755 -o 0 -g 0 "$R3_ASSETS/ui_data/player" "$S/ui_data/player"
+if [ -n "${R3_SYSLIBS_DIR:-}" ] && [ -d "$R3_SYSLIBS_DIR" ]; then
+	for so in libfdk-aac.so.2 libcrypto.so.1.1 libssl.so.1.1 libsndfile.so.1; do
+		if [ -f "$R3_SYSLIBS_DIR/$so" ]; then
+			install -m 0755 -o 0 -g 0 "$R3_SYSLIBS_DIR/$so" "$S/usr/lib/$so"
+		fi
+	done
+fi
 if [ "$PUBKEY" != "-" ]; then
 	install -m 0600 -o 0 -g 0 "$PUBKEY" "$S/ui_data/authorized_keys"
 fi

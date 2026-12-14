@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // ---------------------------------------------------------------------------
 // The bits of OpenSSL's headers used here, restated
@@ -126,16 +127,37 @@ static bool bind_symbol(void *lib, const char *name, void *slot) {
 
 static bool load_symbols(void) {
 	// The target has 1.1; a development host may have 3. The subset used here
-	// is identical in both, so take whichever answers.
-	static const char *ssl_names[] = {"libssl.so.1.1", "libssl.so.3", "libssl.so", NULL};
+	// is identical in both, so take whichever answers. Load crypto first so a
+	// side-loaded libssl.so.1.1 can resolve its libcrypto dependency globally.
 	static const char *crypto_names[] = {"libcrypto.so.1.1", "libcrypto.so.3", "libcrypto.so", NULL};
+	static const char *ssl_names[] = {"libssl.so.1.1", "libssl.so.3", "libssl.so", NULL};
 
-	for (int i = 0; ssl_names[i] && !lib_ssl; i++) {
-		lib_ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
-	}
 	for (int i = 0; crypto_names[i] && !lib_crypto; i++) {
 		lib_crypto = dlopen(crypto_names[i], RTLD_NOW | RTLD_GLOBAL);
 	}
+	for (int i = 0; ssl_names[i] && !lib_ssl; i++) {
+		lib_ssl = dlopen(ssl_names[i], RTLD_NOW | RTLD_GLOBAL);
+	}
+#ifndef HOST_BUILD
+	if (!lib_ssl || !lib_crypto) {
+		const char *sd_crypto = "/mnt/sd_0/.local/lib/libcrypto.so.1.1";
+		const char *sd_ssl = "/mnt/sd_0/.local/lib/libssl.so.1.1";
+		const char *tmp_crypto = "/tmp/sonix_lib/libcrypto.so.1.1";
+		const char *tmp_ssl = "/tmp/sonix_lib/libssl.so.1.1";
+		if (access(tmp_crypto, R_OK) != 0 && access(sd_crypto, R_OK) == 0) {
+			(void)system("mkdir -p /tmp/sonix_lib && cp -f /mnt/sd_0/.local/lib/libcrypto.so.1.1 /tmp/sonix_lib/");
+		}
+		if (access(tmp_ssl, R_OK) != 0 && access(sd_ssl, R_OK) == 0) {
+			(void)system("mkdir -p /tmp/sonix_lib && cp -f /mnt/sd_0/.local/lib/libssl.so.1.1 /tmp/sonix_lib/");
+		}
+		if (!lib_crypto && access(tmp_crypto, R_OK) == 0) {
+			lib_crypto = dlopen(tmp_crypto, RTLD_NOW | RTLD_GLOBAL);
+		}
+		if (!lib_ssl && access(tmp_ssl, R_OK) == 0) {
+			lib_ssl = dlopen(tmp_ssl, RTLD_NOW | RTLD_GLOBAL);
+		}
+	}
+#endif
 	if (!lib_ssl || !lib_crypto) {
 		fprintf(stderr, "tls: OpenSSL not loadable (%s); https will be unavailable\n", dlerror());
 		return false;
