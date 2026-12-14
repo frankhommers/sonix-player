@@ -116,11 +116,11 @@ with open(p, "w", encoding="utf-8") as f:
     f.write("\n")
 EOF
 
-# Copy Sonix's own MiSans regular & bold fonts so vertical metrics match the UI
-# (stock R3 default.otf has deeper descenders that clip 'g'/'p'/'q'/'y'), and
-# symlink Korean/Thai from stock R3 to save UBIFS space.
+# Copy Sonix's own MiSans default.otf so vertical metrics match the UI without
+# clipping descenders (g/p/q/y); omit bold.otf in this dual-boot image so stock
+# HiByOS stays intact within the 480-LEB UBIFS ceiling (fonts.c falls back to
+# default.otf for bold). Symlink Korean/Thai from stock R3.
 install -m 0644 -o 0 -g 0 "$SHARED_RES/fonts/default.otf" "$SONIX_RES/fonts/default.otf"
-install -m 0644 -o 0 -g 0 "$SHARED_RES/fonts/bold.otf" "$SONIX_RES/fonts/bold.otf"
 [ -f "$S/usr/resource/fonts/Korean.ttf" ] && ln -sfn /usr/resource/fonts/Korean.ttf "$SONIX_RES/fonts/korean.otf"
 [ -f "$S/usr/resource/fonts/Thai.ttf" ] && ln -sfn /usr/resource/fonts/Thai.ttf "$SONIX_RES/fonts/thai.otf"
 
