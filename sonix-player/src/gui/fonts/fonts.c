@@ -246,7 +246,9 @@ static void raise_face(lv_font_t *face, int size, int per_mille) {
 	if (pixels <= 0) {
 		return;
 	}
-	freetype_glyph_dsc = face->get_glyph_dsc;
+	if (!freetype_glyph_dsc) {
+		freetype_glyph_dsc = face->get_glyph_dsc;
+	}
 	face->user_data = (void *)(intptr_t)pixels;
 	face->get_glyph_dsc = raised_glyph_dsc;
 }
@@ -269,6 +271,10 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 		return NULL;
 	}
 
+	if (!freetype_glyph_dsc) {
+		freetype_glyph_dsc = head->get_glyph_dsc;
+	}
+
 	// Stock HiBy R3 default.otf (when symlinked into /usr/resource/sonix/fonts)
 	// sits lower than MiSans so descenders (g, p, q, y) clip against label
 	// bottoms; lift it slightly when that symlink is in use.
@@ -283,7 +289,6 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 		}
 	}
 
-	freetype_glyph_dsc = head->get_glyph_dsc;
 	lv_font_t *tail = head;
 
 	lv_font_t *rodin = NULL;
