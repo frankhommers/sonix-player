@@ -1441,6 +1441,115 @@ static void fb_pan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *
 	lv_display_flush_ready(disp);
 }
 
+static uint32_t fb_slcd32_stride;
+static uint8_t *fb_slcd32_buf;
+static bool fb_is_slcd32;
+
+// HiBy R3 (Gen 1) drives a TE-triggered 32bpp XRGB8888 SLCD panel mounted
+// 180 degrees relative to the casing: writes into /dev/fb0 only reach the
+// glass when FBIOPAN_DISPLAY is issued, and pixels are stored upside down.
+static void fb_slcd32_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px) {
+	int32_t xres = (int32_t)fb_var.xres;
+	int32_t yres = (int32_t)fb_var.yres;
+	int32_t w = lv_area_get_width(area);
+	int32_t h = lv_area_get_height(area);
+	uint32_t fstride = fb_slcd32_stride / 4;
+	uint32_t sstride = lv_draw_buf_width_to_stride((uint32_t)w, LV_COLOR_FORMAT_XRGB8888) / 4;
+	const uint32_t *src = (const uint32_t *)px;
+
+	for (int32_t y = 0; y < h; y++) {
+		int32_t sy = area->y1 + y;
+		if (sy < 0 || sy >= yres) {
+			continue;
+		}
+		const uint32_t *srow = src + (size_t)y * sstride;
+		if (!fb_rotated) {
+			uint32_t *drow = (uint32_t *)fb_mem + (size_t)(yres - 1 - sy) * fstride + (size_t)(xres - 1 - area->x1);
+			for (int32_t x = 0; x < w; x++) {
+				drow[-x] = srow[x];
+			}
+		} else {
+			uint32_t *drow = (uint32_t *)fb_mem + (size_t)sy * fstride + (size_t)area->x1;
+			memcpy(drow, srow, (size_t)w * 4);
+		}
+	}
+
+	if (lv_display_flush_is_last(disp)) {
+		fb_var.xoffset = 0;
+		fb_var.yoffset = 0;
+		if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
+			static bool warned;
+			if (!warned) {
+				perror("fb: FBIOPAN_DISPLAY (slcd32)");
+				warned = true;
+			}
+		}
+	}
+	lv_display_flush_ready(disp);
+}
+
+static lv_display_t *try_slcd32_display(void) {
+	fb_fd = open("/dev/fb0", O_RDWR);
+	if (fb_fd < 0) {
+		perror("fb: /dev/fb0");
+		return NULL;
+	}
+
+	struct fb_fix_screeninfo fix;
+	if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0 || ioctl(fb_fd, FBIOGET_FSCREENINFO, &fix) < 0) {
+		close(fb_fd);
+		fb_fd = -1;
+		return NULL;
+	}
+
+	if (fb_var.bits_per_pixel != 32 || fb_var.xres == 0 || fb_var.yres == 0 ||
+		fix.line_length < fb_var.xres * 4 || (size_t)fix.smem_len < (size_t)fix.line_length * fb_var.yres) {
+		close(fb_fd);
+		fb_fd = -1;
+		return NULL;
+	}
+
+	fb_mem = mmap(NULL, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fb_fd, 0);
+	if (fb_mem == MAP_FAILED) {
+		fb_mem = NULL;
+		close(fb_fd);
+		fb_fd = -1;
+		return NULL;
+	}
+
+	uint32_t buf_lines = fb_var.yres < 60 ? fb_var.yres : 60;
+	uint32_t buf_bytes = fb_var.xres * buf_lines * 4;
+	fb_slcd32_buf = malloc(buf_bytes);
+	if (!fb_slcd32_buf) {
+		munmap(fb_mem, fix.smem_len);
+		fb_mem = NULL;
+		close(fb_fd);
+		fb_fd = -1;
+		return NULL;
+	}
+
+	lv_display_t *disp = lv_display_create((int32_t)fb_var.xres, (int32_t)fb_var.yres);
+	if (!disp) {
+		free(fb_slcd32_buf);
+		fb_slcd32_buf = NULL;
+		munmap(fb_mem, fix.smem_len);
+		fb_mem = NULL;
+		close(fb_fd);
+		fb_fd = -1;
+		return NULL;
+	}
+
+	fb_slcd32_stride = fix.line_length;
+	fb_is_slcd32 = true;
+	lv_display_set_color_format(disp, LV_COLOR_FORMAT_XRGB8888);
+	lv_display_set_buffers(disp, fb_slcd32_buf, NULL, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+	lv_display_set_flush_cb(disp, fb_slcd32_flush_cb);
+
+	printf("fb: 32bpp SLCD with 180-deg blit and FBIOPAN_DISPLAY (%ux%u, stride %u)\n", fb_var.xres, fb_var.yres,
+		   fix.line_length);
+	return disp;
+}
+
 static lv_display_t *try_panned_display(void) {
 	fb_fd = open("/dev/fb0", O_RDWR);
 	if (fb_fd < 0) {
@@ -1578,9 +1687,11 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 
 void display_wake_begin(lv_display_t *disp) {
 	if (fb_fd >= 0) {
-		fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-		if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &fb_var) < 0) {
-			perror("fb: FBIOPUT_VSCREENINFO (wake)");
+		if (!fb_is_slcd32) {
+			fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+			if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &fb_var) < 0) {
+				perror("fb: FBIOPUT_VSCREENINFO (wake)");
+			}
 		}
 		if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
 			perror("fb: FBIOPAN_DISPLAY (wake)");
@@ -1740,10 +1851,14 @@ static bool find_touch_node(char *out, size_t out_size) {
 }
 
 static lv_display_t *init_target_display(void) {
-	// Tear-free page flipping when the framebuffer supports it...
+	// Tear-free page flipping when the framebuffer supports 16bpp double buffering,
+	// or 32bpp SLCD panning for HiBy R3 Gen 1...
 	lv_display_t *disp = try_panned_display();
+	if (!disp) {
+		disp = try_slcd32_display();
+	}
 
-	// ...and LVGL's plain single-buffer driver when it does not.
+	// ...and LVGL's plain single-buffer driver when neither matches.
 	if (!disp) {
 		fprintf(stderr, "fb: page flipping unavailable, falling back to the plain fbdev driver\n");
 		disp = lv_linux_fbdev_create();
@@ -1890,7 +2005,7 @@ int main(int argc, char **argv) {
 	const char *config_file = getenv("SONIX_CONFIG");
 #ifndef HOST_BUILD
 	if (!config_file) {
-		config_file = "/usr/data/device_config.ini";
+		config_file = access("/usr/data", W_OK) == 0 ? "/usr/data/device_config.ini" : "/data/device_config.ini";
 	}
 	struct stat config_st;
 	bool first_start = stat(config_file, &config_st) != 0;
@@ -1914,7 +2029,7 @@ int main(int argc, char **argv) {
 	const char *ebook_file = getenv("SONIX_EBOOK_CONFIG");
 #ifndef HOST_BUILD
 	if (!ebook_file) {
-		ebook_file = "/usr/data/ebook_config.ini";
+		ebook_file = access("/usr/data", W_OK) == 0 ? "/usr/data/ebook_config.ini" : "/data/ebook_config.ini";
 	}
 #endif
 	config_store_init(config_ebook_store(), ebook_file);
