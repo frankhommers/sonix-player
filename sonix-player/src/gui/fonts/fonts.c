@@ -269,6 +269,20 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 		return NULL;
 	}
 
+	// Stock HiBy R3 default.otf (when symlinked into /usr/resource/sonix/fonts)
+	// sits lower than MiSans so descenders (g, p, q, y) clip against label
+	// bottoms; lift it slightly when that symlink is in use.
+	{
+		char target[128];
+		ssize_t n = readlink(regular_file, target, sizeof(target) - 1);
+		if (n > 0) {
+			target[n] = '\0';
+			if (strcmp(target, "/usr/resource/fonts/default.otf") == 0) {
+				raise_face(head, size, 90);
+			}
+		}
+	}
+
 	freetype_glyph_dsc = head->get_glyph_dsc;
 	lv_font_t *tail = head;
 

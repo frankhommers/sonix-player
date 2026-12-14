@@ -111,6 +111,11 @@ static void usb_inquiry_string(char *out, size_t out_size) {
 }
 
 #define STORAGE_GADGET "/sys/kernel/config/usb_gadget/android0"
+#define LEGACY_ANDROID_USB "/sys/class/android_usb/android0"
+
+static bool use_legacy_android_usb(void) {
+	return access("/sys/kernel/config/usb_gadget", F_OK) != 0 && access(LEGACY_ANDROID_USB, F_OK) == 0;
+}
 
 bool usb_storage_active(void) { return storage_active; }
 
@@ -305,6 +310,23 @@ static void ensure_storage_gadget(void) {
 		return;
 	}
 
+	if (use_legacy_android_usb()) {
+		char cmd[512];
+		snprintf(cmd, sizeof(cmd),
+				 "echo 0 > %s/enable; "
+				 "echo 32bb > %s/idVendor; "
+				 "echo 0101 > %s/idProduct; "
+				 "echo HiBy > %s/iManufacturer; "
+				 "echo '%s' > %s/iProduct; "
+				 "echo mass_storage > %s/functions; "
+				 "echo 1 > %s/enable",
+				 LEGACY_ANDROID_USB, LEGACY_ANDROID_USB, LEGACY_ANDROID_USB, LEGACY_ANDROID_USB, usb_product(),
+				 LEGACY_ANDROID_USB, LEGACY_ANDROID_USB, LEGACY_ANDROID_USB);
+		int rc = system(cmd);
+		(void)rc;
+		return;
+	}
+
 	// The role first, every time: the gadget below is only worth binding to a
 	// controller that is going to be the peripheral end of the cable.
 	typec_force_sink();
@@ -409,6 +431,16 @@ static bool first_udc(char *out, size_t out_size) {
 }
 
 static bool udc_configured(void) {
+	if (use_legacy_android_usb()) {
+		char *content = read_file_content(LEGACY_ANDROID_USB "/state");
+		if (!content) {
+			return false;
+		}
+		content[strcspn(content, "\r\n")] = '\0';
+		bool configured = strcasecmp(content, "configured") == 0;
+		free(content);
+		return configured;
+	}
 	char *content = read_file_content("/sys/class/udc/13500000.otg_new/state");
 	if (!content) {
 		// Firmware revision with another controller name: take the first one.
@@ -665,9 +697,11 @@ static bool mount_still_up(void) {
 // empty. That is the signal to take the card back -- otherwise the player
 // sits saying "no card" until the cable is physically pulled.
 static bool host_ejected(void) {
-	const char *lun_file = (export_mode == EXPORT_ADB_COMPOSITE)
-							   ? ADB_GADGET "/functions/mass_storage.0/lun.0/file"
-							   : STORAGE_GADGET "/functions/mass_storage.0/lun.0/file";
+	const char *lun_file = use_legacy_android_usb()
+							   ? LEGACY_ANDROID_USB "/f_mass_storage/lun/file"
+							   : ((export_mode == EXPORT_ADB_COMPOSITE)
+									  ? ADB_GADGET "/functions/mass_storage.0/lun.0/file"
+									  : STORAGE_GADGET "/functions/mass_storage.0/lun.0/file");
 
 	char *content = read_file_content(lun_file);
 	if (!content) {
@@ -748,7 +782,16 @@ static void storage_export(void) {
 	// too -- a second gadget can never bind. Otherwise the player's own,
 	// already-bound gadget just gets the medium inserted: one write into
 	// lun.0/file.
-	if (adb_gadget_bound()) {
+	if (use_legacy_android_usb()) {
+		char cmd[512];
+		snprintf(cmd, sizeof(cmd),
+				 "echo 0 > " LEGACY_ANDROID_USB "/f_mass_storage/lun/ro; "
+				 "echo %s > " LEGACY_ANDROID_USB "/f_mass_storage/lun/file",
+				 sd_device);
+		int rc = system(cmd);
+		fprintf(stderr, "usb: legacy medium inserted (%s), exit code %d\n", sd_device, rc);
+		export_mode = EXPORT_OWN_GADGET;
+	} else if (adb_gadget_bound()) {
 		composite_export();
 		export_mode = EXPORT_ADB_COMPOSITE;
 	} else {
@@ -782,7 +825,10 @@ static void storage_export(void) {
 static void storage_restore(void) {
 	fprintf(stderr, "usb: host detached, reclaiming %s\n", sd_device);
 
-	if (export_mode == EXPORT_ADB_COMPOSITE) {
+	if (use_legacy_android_usb()) {
+		int rc = system("echo '' > " LEGACY_ANDROID_USB "/f_mass_storage/lun/file");
+		fprintf(stderr, "usb: legacy medium removed, exit code %d\n", rc);
+	} else if (export_mode == EXPORT_ADB_COMPOSITE) {
 		composite_restore();
 	} else {
 		// Take the medium out; the gadget stays bound (the PC now sees a card

@@ -31,6 +31,7 @@
 #ifndef GADGET
 #define GADGET "/sys/kernel/config/usb_gadget/android0"
 #endif
+#define ANDROID_USB "/sys/class/android_usb/android0"
 #define UAC_FUNC GADGET "/functions/uac_sa.a"
 #define UAC_NODE "/dev/uac_sa"
 
@@ -254,8 +255,33 @@ static bool first_udc(char *out, size_t out_size) {
 // Each step separately, with each failure named: a build that fails has to say
 // which write failed and with what errno, because every one has a different
 // cause.
+// Legacy android_usb gadget (Linux 3.10 on HiBy R3 Gen 1) when configfs
+// usb_gadget is absent.
+static bool use_android_usb(void) {
+	return !path_exists("/sys/kernel/config/usb_gadget") && path_exists(ANDROID_USB);
+}
+
 static bool gadget_build(void) {
 	char path[512];
+
+	if (use_android_usb()) {
+		write_file(ANDROID_USB "/enable", "0");
+		write_file(ANDROID_USB "/idVendor", "32bb");
+		write_file(ANDROID_USB "/idProduct", "0004");
+		write_file(ANDROID_USB "/iManufacturer", "HiBy");
+		write_file(ANDROID_USB "/iProduct", usb_product());
+		if (!write_file(ANDROID_USB "/functions", "uac_sa")) {
+			set_error(tr("usbdac_no_uac"), strerror(errno));
+			return false;
+		}
+		write_file(ANDROID_USB "/f_uac_sa/string_assoc", "HiBy R3");
+		if (!write_file(ANDROID_USB "/enable", "1")) {
+			set_error(tr("usbdac_bind_failed"), "android_usb", strerror(errno));
+			return false;
+		}
+		printf("usbdac: bound legacy android_usb uac_sa gadget\n");
+		return true;
+	}
 
 	// Off the controller first: one controller takes one gadget, and a bound
 	// configuration cannot be changed. Neither write is required to succeed --
@@ -395,6 +421,12 @@ static bool gadget_build(void) {
 }
 
 static void gadget_teardown(void) {
+	if (use_android_usb()) {
+		write_file(ANDROID_USB "/enable", "0");
+		write_file(ANDROID_USB "/functions", "mass_storage");
+		write_file(ANDROID_USB "/enable", "1");
+		return;
+	}
 	write_file(GADGET "/UDC", "\n");
 	unlink_functions();
 	rmdir(UAC_FUNC);
