@@ -1,0 +1,114 @@
+#!/bin/sh
+# Safe Sonix Player launcher for HiBy R3 (Gen 1, Bar version).
+# Invoked by /etc/init.d/S92_03_start_music_player when /ui_data/player exists.
+#
+# Automatic fallback to the stock HiBy interface (/usr/bin/hiby_player.sh) if:
+#   1. /usr/bin/sonix_player is missing or not executable
+#   2. /data/sonix_force_stock exists (one-shot flag, removed on boot)
+#   3. /mnt/sd_0/hiby_stock exists on the microSD card (persistent until removed)
+#   4. sonix_player exits abnormally 3 times within 120 seconds (crash-loop guard)
+#
+# Developer override: if /mnt/sd_0/sonix_player exists, it is copied to
+# /tmp/sonix_player and executed instead of the flashed binary.
+
+SONIX_BIN="/usr/bin/sonix_player"
+STOCK_SCRIPT="/usr/bin/hiby_player.sh"
+FORCE_STOCK_FLAG="/data/sonix_force_stock"
+SD_MOUNT="/mnt/sd_0"
+SD_STOCK_FLAG="$SD_MOUNT/hiby_stock"
+SD_DEV_BIN="$SD_MOUNT/sonix_player"
+LOG_FILE="/tmp/sonix_boot.log"
+
+log() {
+	echo "$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0) sonix-r3: $*" >> "$LOG_FILE"
+}
+
+fallback_stock() {
+	log "falling back to stock HiBy UI ($1)"
+	if [ -d "$SD_MOUNT" ] && [ -w "$SD_MOUNT" ]; then
+		cp -f "$LOG_FILE" "$SD_MOUNT/sonix_boot.log" 2>/dev/null || true
+	fi
+	exec "$STOCK_SCRIPT"
+}
+
+# Optional SSH root shell over Wi-Fi (only when authorized_keys was baked in).
+if [ -s /ui_data/authorized_keys ] && [ -x /bin/sshd ]; then
+	(
+		sleep 5
+		exec /bin/sshd -D -e \
+			-o StrictModes=no \
+			-o PermitRootLogin=prohibit-password \
+			-o PasswordAuthentication=no \
+			-o ChallengeResponseAuthentication=no \
+			-o AuthorizedKeysFile=/ui_data/authorized_keys
+	) >/tmp/sonix_sshd.log 2>&1 &
+fi
+
+# Give early SD mount a brief moment if card is present.
+if [ ! -e "$SD_STOCK_FLAG" ] && [ -b /dev/mmcblk0p1 ] && ! grep -q " $SD_MOUNT " /proc/mounts 2>/dev/null; then
+	mkdir -p "$SD_MOUNT" 2>/dev/null || true
+	mount -o ro /dev/mmcblk0p1 "$SD_MOUNT" 2>/dev/null || true
+	DID_TEMP_MOUNT=1
+else
+	DID_TEMP_MOUNT=0
+fi
+
+if [ -f "$FORCE_STOCK_FLAG" ]; then
+	rm -f "$FORCE_STOCK_FLAG"
+	[ "$DID_TEMP_MOUNT" = 1 ] && umount "$SD_MOUNT" 2>/dev/null || true
+	fallback_stock "force_stock flag"
+fi
+
+if [ -f "$SD_STOCK_FLAG" ]; then
+	[ "$DID_TEMP_MOUNT" = 1 ] && umount "$SD_MOUNT" 2>/dev/null || true
+	fallback_stock "hiby_stock file on SD"
+fi
+
+RUN_BIN="$SONIX_BIN"
+if [ -f "$SD_DEV_BIN" ]; then
+	log "copying dev build from $SD_DEV_BIN to /tmp/sonix_player"
+	if cp -f "$SD_DEV_BIN" /tmp/sonix_player && chmod +x /tmp/sonix_player; then
+		RUN_BIN="/tmp/sonix_player"
+	fi
+fi
+
+if [ "$DID_TEMP_MOUNT" = 1 ]; then
+	umount "$SD_MOUNT" 2>/dev/null || true
+fi
+
+if [ ! -x "$RUN_BIN" ]; then
+	fallback_stock "$RUN_BIN missing or not executable"
+fi
+
+c1=""
+c2=""
+while :; do
+	log "starting $RUN_BIN"
+	"$RUN_BIN" >> "$LOG_FILE" 2>&1
+	rc=$?
+	now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+	log "exited with code $rc at t=${now}s"
+
+	if [ -d "$SD_MOUNT" ] && [ -w "$SD_MOUNT" ]; then
+		cp -f "$LOG_FILE" "$SD_MOUNT/sonix_boot.log" 2>/dev/null || true
+	fi
+
+	# Clean exit (power off / reboot requested by player).
+	if [ "$rc" -eq 0 ]; then
+		exit 0
+	fi
+
+	# 3 abnormal exits within 120 seconds -> set one-shot stock fallback and reboot.
+	if [ -n "$c1" ] && [ $((now - c1)) -lt 120 ]; then
+		log "3 crashes within 120s -> arming stock fallback and rebooting"
+		mkdir -p /data 2>/dev/null || true
+		: > "$FORCE_STOCK_FLAG"
+		sync
+		sleep 1
+		reboot
+		exit 0
+	fi
+	c1="$c2"
+	c2="$now"
+	sleep 1
+done

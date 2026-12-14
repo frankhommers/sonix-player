@@ -143,6 +143,30 @@ bool alsa_board_is_cs43131(void) {
 	return answer != 0;
 }
 
+bool alsa_board_is_es9028(void) {
+	static int answer = -1;
+	if (answer < 0) {
+		const sysinfo_model_t *model = sysinfo_model();
+		answer = (model && model->es9028) ? 1 : 0;
+	}
+	return answer != 0;
+}
+
+static int current_hw_mute = -1;
+
+void alsa_set_hw_mute(bool muted) {
+	if (!alsa_board_is_es9028()) {
+		return;
+	}
+	int v = muted ? 1 : 0;
+	if (v == current_hw_mute) {
+		return;
+	}
+	if (alsa_set_control("Hardware Mute", v) >= 0) {
+		current_hw_mute = v;
+	}
+}
+
 static bool lineout_on;
 static int lineout_saved_percent = -1;
 static int lineout_jack; // the jack the mode was switched on for
@@ -436,15 +460,16 @@ int get_dac_filter(void) { return current_filter < 0 ? 0 : current_filter; }
 // filter and the output route: never poke the codec idly mid-stream.
 static int current_dre = -1;
 
-// DRE does not exist on the CS43131 board: it stays off there and nothing is
-// written.
+// DRE does not exist on the CS43131 or ES9028 boards: it stays off there and
+// nothing is written.
 void set_dac_dre(int enabled) {
-	enabled = enabled && !alsa_board_is_cs43131() ? 1 : 0;
+	bool unsupported = alsa_board_is_cs43131() || alsa_board_is_es9028();
+	enabled = (enabled && !unsupported) ? 1 : 0;
 	if (enabled == current_dre) {
 		return;
 	}
 	current_dre = enabled;
-	if (alsa_board_is_cs43131()) {
+	if (unsupported) {
 		return;
 	}
 	alsa_set_control("DRE_EN", enabled);
@@ -452,7 +477,7 @@ void set_dac_dre(int enabled) {
 }
 
 int get_dac_dre(void) {
-	if (alsa_board_is_cs43131()) {
+	if (alsa_board_is_cs43131() || alsa_board_is_es9028()) {
 		return 0;
 	}
 	return current_dre < 0 ? 1 : current_dre;
@@ -463,16 +488,24 @@ int get_dac_dre(void) {
 static int current_nos = -1;
 
 void set_dac_nos(int enabled) {
-	enabled = enabled ? 1 : 0;
+	enabled = (enabled && !alsa_board_is_es9028()) ? 1 : 0;
 	if (enabled == current_nos) {
 		return;
 	}
 	current_nos = enabled;
+	if (alsa_board_is_es9028()) {
+		return;
+	}
 	alsa_set_control("NOS_EN", enabled);
 	printf("set dac NOS to %d\n", enabled);
 }
 
-int get_dac_nos(void) { return current_nos < 0 ? 0 : current_nos; }
+int get_dac_nos(void) {
+	if (alsa_board_is_es9028()) {
+		return 0;
+	}
+	return current_nos < 0 ? 0 : current_nos;
+}
 
 // ---------------------------------------------------------------------------
 // DoP
@@ -567,6 +600,9 @@ void alsa_suspend_mute(void) {
 		return;
 	}
 #ifndef HOST_BUILD
+	if (alsa_board_is_es9028()) {
+		alsa_set_hw_mute(true);
+	}
 	alsa_set_control("Right Playback Volume", 255);
 	alsa_set_control("Left Playback Volume", 255);
 	usleep(30 * 1000); // the codec's own volume ramp
@@ -736,6 +772,28 @@ void auto_set_output(void) {
 		return;
 	}
 
+	// The ES9028Q2M board (HiBy R3 Gen 1): 3.5 mm (2, or 1 for line-out) and
+	// 2.5 mm balanced (3), no HBC3000 and no "Balance Lineout En". Mute around
+	// the route transition to avoid pops.
+	if (alsa_board_is_es9028()) {
+		int route = detect_output();
+		if (route == current_output) {
+			return;
+		}
+		bool was_unmuted = (current_hw_mute == 0);
+		alsa_set_hw_mute(true);
+		usleep(30 * 1000);
+		if (alsa_set_control("Output Port Switch", route) >= 0) {
+			current_output = route;
+			usleep(50 * 1000);
+			printf("set output to %d (es9028)\n", route);
+		}
+		if (was_unmuted) {
+			alsa_set_hw_mute(false);
+		}
+		return;
+	}
+
 	// Read once: the jack can be pulled between two reads, and the route and
 	// the flag have to be decided from the same picture of the world.
 	int output = detect_output();
@@ -787,6 +845,16 @@ void alsa_controls_rewrite_output(void) {
 	alsa_wait_output_reinit();
 
 	int output = detect_output();
+	if (alsa_board_is_es9028()) {
+		current_hw_mute = -1;
+		alsa_set_hw_mute(true);
+		current_output = -1;
+		if (alsa_set_control("Output Port Switch", output) >= 0) {
+			current_output = output;
+		}
+		printf("set output to %d after suspend (es9028)\n", output);
+		return;
+	}
 	int flag = (lineout_on && output == 3) ? 1 : 0;
 
 	// The flag first: the driver reads it while applying route 3.

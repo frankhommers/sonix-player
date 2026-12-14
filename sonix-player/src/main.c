@@ -2326,14 +2326,22 @@ int main(int argc, char **argv) {
 	// power / display idle management (backlight, screen-off, SoC suspend).
 	// On the host build every device path is left NULL so nothing touches the
 	// developer's own backlight/framebuffer/suspend.
+#ifndef HOST_BUILD
+	const char *bl_path = "/sys/class/backlight/backlight_pwm0/brightness";
+	const char *bl_max_path = "/sys/class/backlight/backlight_pwm0/max_brightness";
+	if (access(bl_path, F_OK) != 0 && access("/sys/class/backlight/pwm-backlight.0/brightness", F_OK) == 0) {
+		bl_path = "/sys/class/backlight/pwm-backlight.0/brightness";
+		bl_max_path = "/sys/class/backlight/pwm-backlight.0/max_brightness";
+	}
+#endif
 	power_config_t power_cfg = {
 #ifdef HOST_BUILD
 		.brightness_path = NULL,
 		.max_brightness_path = NULL,
 		.blank_path = NULL,
 #else
-		.brightness_path = "/sys/class/backlight/backlight_pwm0/brightness",
-		.max_brightness_path = "/sys/class/backlight/backlight_pwm0/max_brightness",
+		.brightness_path = bl_path,
+		.max_brightness_path = bl_max_path,
 		// Screen on/off via the framebuffer blank node -- the same mechanism
 		// Rockbox's HiBy port uses. Writing here powers the backlight, panel,
 		// and touch controller together, and is reliably reversible.

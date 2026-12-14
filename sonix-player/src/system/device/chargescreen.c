@@ -48,7 +48,16 @@ bool chargescreen_mark(int mark) {
 #define BLANK_NODE "/sys/class/graphics/fb0/blank"
 #define BACKLIGHT_NODE "/sys/class/backlight/backlight_pwm0/brightness"
 #define BACKLIGHT_MAX_NODE "/sys/class/backlight/backlight_pwm0/max_brightness"
+#define BACKLIGHT_NODE_R3 "/sys/class/backlight/pwm-backlight.0/brightness"
+#define BACKLIGHT_MAX_NODE_R3 "/sys/class/backlight/pwm-backlight.0/max_brightness"
 #define SUPPLY_DIR "/sys/class/power_supply"
+
+static const char *charge_backlight_node(void) {
+	return access(BACKLIGHT_NODE, F_OK) == 0 ? BACKLIGHT_NODE : BACKLIGHT_NODE_R3;
+}
+static const char *charge_backlight_max_node(void) {
+	return access(BACKLIGHT_MAX_NODE, F_OK) == 0 ? BACKLIGHT_MAX_NODE : BACKLIGHT_MAX_NODE_R3;
+}
 
 // The R3 Pro II's RGB LED takes a pattern; the R1 has a red and a blue LED of
 // their own (led.c). Patterns: 1 the start-up aqua, 5 off, 6 the charging red.
@@ -542,7 +551,7 @@ static void unblank(void) {
 static void backlight_on(void) {
 	char buf[16];
 	snprintf(buf, sizeof(buf), "%d", brightness);
-	write_str(BACKLIGHT_NODE, buf);
+	write_str(charge_backlight_node(), buf);
 	screen_on = true;
 }
 
@@ -583,7 +592,7 @@ static void show_boot_logo(int percent) {
 }
 
 static void dark(void) {
-	write_str(BACKLIGHT_NODE, "1");
+	write_str(charge_backlight_node(), "1");
 	write_str(BLANK_NODE, "4"); // FB_BLANK_POWERDOWN
 	screen_on = false;
 }
@@ -618,7 +627,7 @@ static void font_close(void) {
 
 // [screen] brightness, clamped to what the panel takes.
 static int configured_brightness(void) {
-	int max = read_int(BACKLIGHT_MAX_NODE, 100);
+	int max = read_int(charge_backlight_max_node(), 100);
 	int value = (int)config_get_int("screen", "brightness", -1);
 	if (value < 0) {
 		value = BRIGHTNESS_DEFAULT;
@@ -644,7 +653,8 @@ static int open_keys(void) {
 			continue;
 		}
 		char name[128] = {0};
-		if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && strcmp(name, KEYS_NAME) == 0) {
+		if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
+			(strcmp(name, KEYS_NAME) == 0 || strcmp(name, "gpio-keys") == 0)) {
 			closedir(d);
 			return fd;
 		}

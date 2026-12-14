@@ -50,6 +50,11 @@
 
 #if defined(__mips__) && !defined(HOST_BUILD)
 
+// Moved from librt (GLIBC_2.2) into libc in glibc 2.17. Pinning to GLIBC_2.2
+// (with -lrt in TARGET_LDFLAGS) keeps the binary runnable on HiBy R3 Gen 1
+// (glibc 2.16) as well as R3 Pro II and R1 (glibc 2.22).
+__asm__(".symver clock_gettime,clock_gettime@GLIBC_2.2");
+
 // Reimplemented in glibc 2.27.
 __asm__(".symver powf,powf@GLIBC_2.0");
 __asm__(".symver expf,expf@GLIBC_2.0");

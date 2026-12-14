@@ -18,6 +18,12 @@ int detect_output(void); // the "Output Port Switch" value for what is plugged i
 // goes to the chip by another way. See alsa-controls.c.
 bool alsa_board_is_cs43131(void);
 
+// True on the HiBy R3 (Gen 1) audio board: ESS ES9028Q2M with 3.5 mm and
+// 2.5 mm balanced outputs, no HBC3000, no DRE or NOS, and a "Hardware Mute"
+// mixer control that must be cleared (0) to unmute playback.
+bool alsa_board_is_es9028(void);
+void alsa_set_hw_mute(bool muted);
+
 // The route on the OTHER physical socket, where the route is parked before a
 // suspend. Routes 1 and 2 are the two faces of the 3.5 mm one and the driver
 // runs nothing between them, so a partner picked by "any different number"

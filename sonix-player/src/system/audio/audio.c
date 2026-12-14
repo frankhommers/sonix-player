@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "src/system/audio/alsa-controls.h"
+#include "src/system/audio/usbaudio.h"
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/decode/decode.h"
 #include "src/system/decode/growfile.h"
@@ -1709,6 +1710,9 @@ static snd_pcm_t *open_pcm_device(int channels, int sample_rate, int bits_per_sa
 	pcm_opening = true;
 	last_open_err = 0;
 	snd_pcm_t *pcm = open_pcm_device_now(channels, sample_rate, bits_per_sample, period_size_out);
+	if (pcm && !output_is_bluetooth() && !usbaudio_active()) {
+		alsa_set_hw_mute(false);
+	}
 	if (!pcm && last_open_err == 0) {
 		last_open_err = -EIO;
 	}

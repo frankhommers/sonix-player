@@ -2020,7 +2020,7 @@ void input_host_button(int code, bool down) {
 // these threads ignore.
 #ifndef HOST_BUILD
 static void start_builtin_input_threads(void) {
-	static const char *const NAMES[] = {"md-gpio-keys", "jz adc keyboard"};
+	static const char *const NAMES[] = {"md-gpio-keys", "jz adc keyboard", "gpio-keys", "adc_key"};
 	const char *touch = panel_touch_device();
 	int found = 0;
 

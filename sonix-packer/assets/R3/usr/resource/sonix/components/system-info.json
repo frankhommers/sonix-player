@@ -1,0 +1,7 @@
+{
+    "device-name": "HiBy R3",
+    "dac-info": "ESS ES9028Q2M",
+    "OS_version": "1.3.3-r3",
+    "build_version": "0",
+    "ota-repo": "frankhommers/sonix-player"
+}

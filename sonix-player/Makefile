@@ -154,7 +154,7 @@ HOST_LDFLAGS = $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell p
 			   $(shell pkg-config --libs opusfile wavpack)
 #
 # --gc-sections: the other half of -ffunction-sections (see TARGET_CFLAGS).
-TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound \
+TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lrt -lm -ldl -lasound \
 				 $(GB_LDFLAGS) -Wl,--gc-sections
 
 # FreeType for the target, built static: the rootfs has no libfreetype.so. The
@@ -340,9 +340,10 @@ strip-target:
 
 CROSS_READELF ?= $(ROCKBOX_TOOLCHAIN_DIR)/bin/mipsel-rockbox-linux-gnu-readelf
 
-# The device's glibc, as major.minor.
+# The oldest supported device's glibc, as major.minor (HiBy R3 Gen 1: 2.16;
+# R3 Pro II and R1: 2.22).
 DEVICE_GLIBC_MAJOR = 2
-DEVICE_GLIBC_MINOR = 22
+DEVICE_GLIBC_MINOR = 16
 
 .PHONY: check-abi
 check-abi:
