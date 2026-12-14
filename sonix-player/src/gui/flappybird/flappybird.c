@@ -34,7 +34,9 @@ lv_obj_t *flappybird_screen;
 #define ART_DIR SONIX_RESOURCE_DIR "/gui/flappybird"
 #define ART_MAX_BYTES (256 * 1024)
 
-#define SCALE 4
+#define SCALE_MAX 4
+static int art_scale = SCALE_MAX;
+#define SCALE art_scale
 
 #define STEP_US 16667
 #define MAX_STEPS_PER_TICK 4
@@ -130,18 +132,20 @@ lv_obj_t *flappybird_screen;
 // Half of a fade through black between two screens of the game.
 #define FADE_STEPS 10
 
-// Screen positions, in panel pixels, for the 720-row panel. On a taller one
-// the menus and the labels move down by half the extra rows (layout_shift).
-#define TITLE_LOGO_Y 96
-#define TITLE_PLAY_ABOVE_GROUND 20
-#define CORNER_MARGIN 24
-#define SCORE_Y 40
-#define READY_LABEL_Y 100
-#define HOW_TO_ABOVE_GROUND 16
-#define READY_BIRD_ABOVE_HOW_TO 34
-#define OVER_LABEL_Y 60
-#define OVER_BOARD_Y 170
-#define OVER_BUTTONS_GAP 24
+// Screen positions, in panel pixels, for the 720-row panel (scaled by art_scale
+// / 4 on compact panels such as 360x480). On a taller 4x panel the menus and
+// labels move down by half the extra rows (layout_shift).
+#define LAYOUT_PX(v) (((v) * art_scale) / SCALE_MAX)
+#define TITLE_LOGO_Y LAYOUT_PX(96)
+#define TITLE_PLAY_ABOVE_GROUND LAYOUT_PX(20)
+#define CORNER_MARGIN LAYOUT_PX(24)
+#define SCORE_Y LAYOUT_PX(40)
+#define READY_LABEL_Y LAYOUT_PX(100)
+#define HOW_TO_ABOVE_GROUND LAYOUT_PX(16)
+#define READY_BIRD_ABOVE_HOW_TO LAYOUT_PX(34)
+#define OVER_LABEL_Y LAYOUT_PX(60)
+#define OVER_BOARD_Y LAYOUT_PX(170)
+#define OVER_BUTTONS_GAP LAYOUT_PX(24)
 #define BUTTON_PRESS_SHIFT SCALE
 
 // Artwork pixels between two digits: the running score's overlap by one, the
@@ -264,9 +268,15 @@ static bool sprite_load(sprite_t *s, const char *name) {
 	return true;
 }
 
-// Pixel pairs, so each artwork pixel goes in as two 32-bit stores.
+// Pixel pairs, so each artwork pixel goes in as 1 (2x) or 2 (4x) 32-bit stores.
 static void widen_row(uint16_t *dst, const uint16_t *src, int n) {
 	uint32_t *d = (uint32_t *)dst;
+	if (art_scale == 2) {
+		for (int x = 0; x < n; x++) {
+			d[x] = (uint32_t)src[x] | ((uint32_t)src[x] << 16);
+		}
+		return;
+	}
 	for (int x = 0; x < n; x++) {
 		uint32_t pair = (uint32_t)src[x] | ((uint32_t)src[x] << 16);
 		d[2 * x] = pair;
@@ -580,7 +590,7 @@ static void blit4_clipped(const sprite_t *s, int x, int y, int y_end, unsigned o
 	if (y_end > panel_h) {
 		y_end = panel_h;
 	}
-	uint32_t pairs[BG_W * SCALE / 2];
+	uint32_t pairs[BG_W * SCALE_MAX / 2];
 	for (int j = 0; j < s->h; j++) {
 		int top = y + j * SCALE;
 		if (top >= y_end) {
@@ -1539,11 +1549,15 @@ void flappybird_open(void) {
 void flappybird_init(gui_config_t *cfg) {
 	panel_w = (int)cfg->screen_width;
 	panel_h = (int)cfg->screen_height;
+	art_scale = (panel_w < 480 || panel_h < 600) ? 2 : SCALE_MAX;
 	view_h = panel_h / SCALE;
 	ground_top = view_h - GROUND_H;
-	layout_shift = (panel_h - 720) / 2;
+	layout_shift = (art_scale == SCALE_MAX) ? (panel_h - 720) / 2 : 0;
 	// The background stands on the bottom of the panel.
 	bg_row0 = BG_H - view_h;
+	if (bg_row0 < 0) {
+		bg_row0 = 0;
+	}
 
 	lv_obj_set_style_bg_color(flappybird_screen, lv_color_black(), 0);
 	lv_obj_set_style_bg_opa(flappybird_screen, LV_OPA_COVER, 0);
