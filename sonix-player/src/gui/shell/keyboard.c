@@ -1627,6 +1627,9 @@ keyboard_t *keyboard_create(lv_obj_t *parent, int width, int height, lv_obj_t *f
 	if (!kb) {
 		return NULL;
 	}
+	if (width < 480 && height > 240) {
+		height = (height * 72) / 100;
+	}
 	kb->field = field;
 	kb->host = parent;
 	kb->jp_mode = KB_JP_DEFAULT_MODE;

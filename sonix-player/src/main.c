@@ -1974,6 +1974,17 @@ int main(int argc, char **argv) {
 	// After lv_init(), never before: it would overwrite this.
 	lv_rand_set_seed((uint32_t)time(NULL) ^ (uint32_t)getpid());
 
+	// Scale fonts proportionally for narrower panels (e.g. 360x480 on HiBy R3)
+	// before fonts_init() rasterises the UI font table.
+	{
+		int early_w = SCREEN_WIDTH;
+		int early_h = SCREEN_HEIGHT;
+		panel_size(&early_w, &early_h, 0, 0);
+		if (early_w < SCREEN_WIDTH) {
+			fonts_set_scale_percent((early_w * 100) / SCREEN_WIDTH);
+		}
+	}
+
 	// The fonts, before anything can create a widget: every lv_font_t the
 	// interface points at is filled in here, from /usr/resource/sonix/fonts through
 	// FreeType -- the stock player's own mechanism. Without default.otf there
@@ -2087,11 +2098,14 @@ int main(int argc, char **argv) {
 			   model ? model->name : "no model this build knows, so the default");
 	}
 
+	int8_t top_bar_h = panel_w < SCREEN_WIDTH ? 38 : 44;
+	int8_t page_pad = panel_w < SCREEN_WIDTH ? 10 : 15;
+
 	gui_config_t gui_cfg = {
 		.screen_width = (uint32_t)panel_w,
 		.screen_height = (uint32_t)panel_h,
-		.top_bar_height = 44,
-		.padding = 15,
+		.top_bar_height = top_bar_h,
+		.padding = page_pad,
 #ifdef HOST_BUILD
 		.sd_root_path = music_path,
 #else

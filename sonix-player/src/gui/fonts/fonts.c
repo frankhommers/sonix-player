@@ -145,17 +145,36 @@ static const text_step_t LARGE_STEPS[] = {
 };
 
 static bool large_text;
+static int font_scale_percent = 100;
+
+void fonts_set_scale_percent(int percent) {
+	if (percent < 50) {
+		percent = 50;
+	} else if (percent > 100) {
+		percent = 100;
+	}
+	font_scale_percent = percent;
+}
+
+static int scale_px(int px) {
+	if (font_scale_percent == 100) {
+		return px;
+	}
+	int scaled = (px * font_scale_percent + 50) / 100;
+	return scaled < 10 ? 10 : scaled;
+}
 
 static int drawn_size(int size, bool large) {
-	if (!large) {
-		return size;
-	}
-	for (size_t i = 0; i < sizeof(LARGE_STEPS) / sizeof(LARGE_STEPS[0]); i++) {
-		if (LARGE_STEPS[i].size == size) {
-			return LARGE_STEPS[i].large;
+	int base = size;
+	if (large) {
+		for (size_t i = 0; i < sizeof(LARGE_STEPS) / sizeof(LARGE_STEPS[0]); i++) {
+			if (LARGE_STEPS[i].size == size) {
+				base = LARGE_STEPS[i].large;
+				break;
+			}
 		}
 	}
-	return size;
+	return scale_px(base);
 }
 
 bool fonts_large_text(void) { return large_text; }

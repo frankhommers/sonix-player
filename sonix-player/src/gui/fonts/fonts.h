@@ -57,6 +57,10 @@ extern lv_font_t font_ui_36_bold;
 extern lv_font_t font_ui_64_bold;
 extern lv_font_t font_ui_72; // the screensaver's clock, nothing else is this big
 
+// Scales all UI font sizes by `percent` (50..100, default 100) for panels
+// narrower than 480 px (e.g. 75 on a 360x480 HiBy R3). Call before fonts_init().
+void fonts_set_scale_percent(int percent);
+
 // Loads the faces and fills the objects above. Must run after lv_init() (it
 // uses LVGL's FreeType binding) and before the first widget is created.
 // Returns false when the default face could not be opened at all -- nothing

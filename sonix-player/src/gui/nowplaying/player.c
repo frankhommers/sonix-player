@@ -5110,10 +5110,11 @@ void player_init(gui_config_t *cfg) {
 	// square as wide as the screen, sitting flush at the top (this page hides
 	// the status bar), and the controls get whatever height is left. On a panel
 	// too short for that, the artwork gives up height rather than the controls.
+	int min_menu_h = cfg->screen_height < 600 ? (PLAYER_MENU_MIN_HEIGHT * 4) / 5 : PLAYER_MENU_MIN_HEIGHT;
 	int cover_size = (int)cfg->screen_width;
 	int menu_height = (int)cfg->screen_height - cover_size;
-	if (menu_height < PLAYER_MENU_MIN_HEIGHT) {
-		menu_height = PLAYER_MENU_MIN_HEIGHT;
+	if (menu_height < min_menu_h) {
+		menu_height = min_menu_h;
 		cover_size = (int)cfg->screen_height - menu_height;
 		if (cover_size < 64)
 			cover_size = 64;
