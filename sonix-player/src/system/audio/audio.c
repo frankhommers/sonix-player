@@ -330,8 +330,8 @@ static void *output_reinit_thread(void *unused) {
 }
 
 void audio_start_output_reinit_after_resume(void) {
-	// No HBC3000 on the CS43131 board: nothing went down, nothing to re-init.
-	if (alsa_board_is_cs43131()) {
+	// No HBC3000 on the CS43131 or ES9028 boards: nothing went down, nothing to re-init.
+	if (alsa_board_is_cs43131() || alsa_board_is_es9028()) {
 		alsa_suspend_restore();
 		return;
 	}
@@ -373,6 +373,10 @@ void audio_start_output_reinit_after_resume(void) {
 void audio_park_output_before_suspend(void) {
 	if (alsa_board_is_cs43131()) {
 		return; // no HBC3000, and no thump to take away
+	}
+	if (alsa_board_is_es9028()) {
+		alsa_set_hw_mute(1);
+		return; // ES9028 has a hardware mute switch and no HBC3000 FPGA
 	}
 	alsa_wait_output_reinit(); // the last wake's re-init, if still running
 	int x = detect_output();

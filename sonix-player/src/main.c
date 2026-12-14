@@ -1172,6 +1172,7 @@ static lv_display_t *init_host_display(void) {
 }
 
 // No panel to re-arm on the host: the SDL window never blanks.
+void display_set_blanked(bool blanked) { (void)blanked; }
 void display_wake_begin(lv_display_t *disp) { (void)disp; }
 void display_wake_end(lv_display_t *disp) { (void)disp; }
 
@@ -1444,6 +1445,7 @@ static void fb_pan_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *
 static uint32_t fb_slcd32_stride;
 static uint8_t *fb_slcd32_buf;
 static bool fb_is_slcd32;
+static bool fb_slcd32_blanked;
 
 // HiBy R3 (Gen 1) drives a TE-triggered 32bpp XRGB8888 SLCD panel mounted
 // 180 degrees relative to the casing: writes into /dev/fb0 only reach the
@@ -1474,7 +1476,7 @@ static void fb_slcd32_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_
 		}
 	}
 
-	if (lv_display_flush_is_last(disp)) {
+	if (lv_display_flush_is_last(disp) && !fb_slcd32_blanked) {
 		fb_var.xoffset = 0;
 		fb_var.yoffset = 0;
 		if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
@@ -1685,13 +1687,16 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 // not have, and the SIGSEGV parks the process with the panel dark.
 // ---------------------------------------------------------------------------
 
+void display_set_blanked(bool blanked) { fb_slcd32_blanked = blanked; }
+
 void display_wake_begin(lv_display_t *disp) {
 	if (fb_fd >= 0) {
-		if (!fb_is_slcd32) {
-			fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
-			if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &fb_var) < 0) {
-				perror("fb: FBIOPUT_VSCREENINFO (wake)");
-			}
+		if (fb_is_slcd32) {
+			return; // let the wake repaint blit the full frame before panning the SLCD
+		}
+		fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
+		if (ioctl(fb_fd, FBIOPUT_VSCREENINFO, &fb_var) < 0) {
+			perror("fb: FBIOPUT_VSCREENINFO (wake)");
 		}
 		if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
 			perror("fb: FBIOPAN_DISPLAY (wake)");
@@ -1703,6 +1708,16 @@ void display_wake_begin(lv_display_t *disp) {
 
 void display_wake_end(lv_display_t *disp) {
 	if (fb_fd >= 0) {
+		if (fb_is_slcd32 && !fb_slcd32_blanked) {
+			// The R3 SLCD occasionally drops the very first TE pan after an
+			// unblank; wait one transfer window and issue a safety re-pan.
+			usleep(40 * 1000);
+			fb_var.xoffset = 0;
+			fb_var.yoffset = 0;
+			if (ioctl(fb_fd, FBIOPAN_DISPLAY, &fb_var) < 0) {
+				perror("fb: FBIOPAN_DISPLAY (wake end)");
+			}
+		}
 		return; // the wake repaint's own flush pans to the freshly drawn page
 	}
 	lv_linux_fbdev_set_force_refresh(disp, false);

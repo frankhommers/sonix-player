@@ -492,12 +492,33 @@ static bool gadget_write_udc(const char *text) {
 	return ok;
 }
 
-static void gadget_unbind(void) { gadget_write_udc(""); }
+static void gadget_unbind(void) {
+	if (use_legacy_android_usb()) {
+		FILE *f = fopen(LEGACY_ANDROID_USB "/enable", "w");
+		if (f) {
+			fputs("0\n", f);
+			fclose(f);
+		}
+		return;
+	}
+	gadget_write_udc("");
+}
 
 // Puts the gadget back on the controller. False when there is no gadget to put
 // back -- it has never been built, or something removed it -- and the caller
 // falls back to building one.
 static bool gadget_rebind(void) {
+	if (use_legacy_android_usb()) {
+		FILE *f = fopen(LEGACY_ANDROID_USB "/enable", "w");
+		if (!f) {
+			return false;
+		}
+		bool ok = fputs("1\n", f) >= 0;
+		if (fclose(f) != 0) {
+			ok = false;
+		}
+		return ok;
+	}
 	char udc[NAME_MAX + 1];
 	if (access(STORAGE_GADGET "/UDC", W_OK) != 0 || !first_udc(udc, sizeof(udc))) {
 		return false;
@@ -607,6 +628,11 @@ bool usb_vbus_present(void) { return vbus_present(); }
 void usb_suspend_prepare(void) {
 	if (!sd_device[0]) {
 		return; // USB mode was never started (host build, or no card)
+	}
+	if (use_legacy_android_usb()) {
+		gadget_unbind();
+		fprintf(stderr, "usb: legacy android_usb disabled for suspend\n");
+		return;
 	}
 	// Every gadget, not just ours: with ADB on it is adbd's gadget that holds
 	// the controller.

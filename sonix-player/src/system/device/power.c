@@ -1500,6 +1500,7 @@ void power_screen_off(void) {
 
 	set_indevs_enabled(false); // no touch events into LVGL while the panel is down
 	fade_to(BRIGHTNESS_MIN);   // smooth dim down
+	display_set_blanked(true);
 	screen_power(false);
 
 	// With the panel dark, draw what the next wake should open on straight
@@ -1630,6 +1631,7 @@ void power_screen_on(void) {
 
 	screen_power(true);			 // panel, backlight and touch controller back up
 	usleep(SCREEN_ON_SETTLE_US); // let the panel + backlight finish re-initializing
+	display_set_blanked(false);
 	set_indevs_enabled(true);
 	indev_timers_set_paused(false);
 
