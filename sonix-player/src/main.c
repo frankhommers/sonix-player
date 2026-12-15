@@ -1172,6 +1172,7 @@ static lv_display_t *init_host_display(void) {
 }
 
 // No panel to re-arm on the host: the SDL window never blanks.
+bool display_is_slcd32(void) { return false; }
 void display_set_blanked(bool blanked) { (void)blanked; }
 void display_wake_begin(lv_display_t *disp) { (void)disp; }
 void display_wake_end(lv_display_t *disp) { (void)disp; }
@@ -1687,11 +1688,146 @@ uint16_t *display_capture_frame(int *out_w, int *out_h) {
 // not have, and the SIGSEGV parks the process with the panel dark.
 // ---------------------------------------------------------------------------
 
+static int slcd32_touch_fd = -1;
+static int slcd32_touch_x;
+static int slcd32_touch_y;
+static int slcd32_touch_min_x;
+static int slcd32_touch_max_x;
+static int slcd32_touch_min_y;
+static int slcd32_touch_max_y;
+static bool slcd32_touch_down;
+static char slcd32_touch_path[32];
+
+static int slcd32_touch_scale(int v, int in_min, int in_max, int out_max) {
+	if (in_min != in_max) {
+		v = (v - in_min) * out_max / (in_max - in_min);
+	}
+	if (v < 0) {
+		return 0;
+	}
+	if (v > out_max) {
+		return out_max;
+	}
+	return v;
+}
+
+static bool slcd32_touch_open(const char *path) {
+	if (slcd32_touch_fd >= 0) {
+		close(slcd32_touch_fd);
+		slcd32_touch_fd = -1;
+	}
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+	if (fd < 0) {
+		perror("touch: open");
+		return false;
+	}
+	struct input_absinfo absinfo;
+	slcd32_touch_min_x = 0;
+	slcd32_touch_max_x = 0;
+	slcd32_touch_min_y = 0;
+	slcd32_touch_max_y = 0;
+	if (ioctl(fd, EVIOCGABS(ABS_X), &absinfo) == 0 && absinfo.minimum != absinfo.maximum) {
+		slcd32_touch_min_x = absinfo.minimum;
+		slcd32_touch_max_x = absinfo.maximum;
+	}
+	if (ioctl(fd, EVIOCGABS(ABS_Y), &absinfo) == 0 && absinfo.minimum != absinfo.maximum) {
+		slcd32_touch_min_y = absinfo.minimum;
+		slcd32_touch_max_y = absinfo.maximum;
+	}
+	slcd32_touch_fd = fd;
+	slcd32_touch_down = false;
+	return true;
+}
+
+static void slcd32_touch_wake_reset(void) {
+	if (!slcd32_touch_path[0]) {
+		return;
+	}
+	if (slcd32_touch_fd < 0) {
+		slcd32_touch_open(slcd32_touch_path);
+	}
+	if (slcd32_touch_fd < 0) {
+		return;
+	}
+	struct input_event ev;
+	int drained = 0;
+	ssize_t br;
+	while ((br = read(slcd32_touch_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+		drained++;
+	}
+	if (br < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+		slcd32_touch_open(slcd32_touch_path);
+	}
+	slcd32_touch_down = false;
+	printf("touch: slcd32 wake reset (fd=%d, drained=%d)\n", slcd32_touch_fd, drained);
+}
+
+static void slcd32_touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
+	(void)indev;
+	if (slcd32_touch_fd < 0 && slcd32_touch_path[0]) {
+		slcd32_touch_open(slcd32_touch_path);
+	}
+	if (slcd32_touch_fd >= 0) {
+		struct input_event ev;
+		ssize_t br;
+		while ((br = read(slcd32_touch_fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+			if (ev.type == EV_ABS) {
+				if (ev.code == ABS_X || ev.code == ABS_MT_POSITION_X) {
+					slcd32_touch_x = ev.value;
+				} else if (ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y) {
+					slcd32_touch_y = ev.value;
+				} else if (ev.code == ABS_MT_TRACKING_ID) {
+					slcd32_touch_down = (ev.value != -1);
+				}
+			} else if (ev.type == EV_KEY && (ev.code == BTN_TOUCH || ev.code == BTN_MOUSE)) {
+				slcd32_touch_down = (ev.value != 0);
+			}
+		}
+		if (br < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			fprintf(stderr, "touch: slcd32 read error (%s), reopening %s\n", strerror(errno), slcd32_touch_path);
+			slcd32_touch_open(slcd32_touch_path);
+		}
+	}
+
+	int max_x = fb_var.xres > 0 ? (int)fb_var.xres - 1 : 359;
+	int max_y = fb_var.yres > 0 ? (int)fb_var.yres - 1 : 479;
+	int px = slcd32_touch_scale(slcd32_touch_x, slcd32_touch_min_x, slcd32_touch_max_x, max_x);
+	int py = slcd32_touch_scale(slcd32_touch_y, slcd32_touch_min_y, slcd32_touch_max_y, max_y);
+	if (fb_rotated) {
+		px = max_x - px;
+		py = max_y - py;
+	}
+	data->point.x = px;
+	data->point.y = py;
+	data->state = slcd32_touch_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+static lv_indev_t *slcd32_touch_create(const char *path) {
+	if (!slcd32_touch_open(path)) {
+		return NULL;
+	}
+	snprintf(slcd32_touch_path, sizeof(slcd32_touch_path), "%s", path);
+	lv_indev_t *indev = lv_indev_create();
+	if (!indev) {
+		close(slcd32_touch_fd);
+		slcd32_touch_fd = -1;
+		return NULL;
+	}
+	lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+	lv_indev_set_read_cb(indev, slcd32_touch_read_cb);
+	printf("touch: resilient slcd32 evdev driver on %s (x=%d..%d, y=%d..%d)\n", path, slcd32_touch_min_x,
+		   slcd32_touch_max_x, slcd32_touch_min_y, slcd32_touch_max_y);
+	return indev;
+}
+
+bool display_is_slcd32(void) { return fb_is_slcd32; }
+
 void display_set_blanked(bool blanked) { fb_slcd32_blanked = blanked; }
 
 void display_wake_begin(lv_display_t *disp) {
 	if (fb_fd >= 0) {
 		if (fb_is_slcd32) {
+			slcd32_touch_wake_reset();
 			return; // let the wake repaint blit the full frame before panning the SLCD
 		}
 		fb_var.activate = FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE;
@@ -1787,7 +1923,7 @@ void display_set_rotated(bool rotated) {
 
 	// The touch panel turns with the picture: an inverted calibration maps
 	// the top-left corner of the glass to the bottom-right of the screen.
-	if (fb_touch) {
+	if (fb_touch && !fb_is_slcd32) {
 		if (fb_rotated) {
 			lv_evdev_set_calibration(fb_touch, (int)fb_var.xres - 1, (int)fb_var.yres - 1, 0, 0);
 		} else {
@@ -1889,20 +2025,22 @@ static lv_display_t *init_target_display(void) {
 	char found[sizeof(fb_touch_node)];
 	lv_indev_t *touch = NULL;
 	if (find_touch_node(found, sizeof(found))) {
-		touch = lv_evdev_create(LV_INDEV_TYPE_POINTER, found);
+		touch = fb_is_slcd32 ? slcd32_touch_create(found) : lv_evdev_create(LV_INDEV_TYPE_POINTER, found);
 		if (touch) {
 			snprintf(fb_touch_node, sizeof(fb_touch_node), "%s", found);
 		}
 	}
 	if (!touch) {
-		touch = lv_evdev_create(LV_INDEV_TYPE_POINTER, "/dev/input/event1");
+		touch = fb_is_slcd32 ? slcd32_touch_create("/dev/input/event1")
+							 : lv_evdev_create(LV_INDEV_TYPE_POINTER, "/dev/input/event1");
 		if (touch) {
 			snprintf(fb_touch_node, sizeof(fb_touch_node), "%s", "/dev/input/event1");
 		}
 	}
 	if (!touch) {
 		fprintf(stderr, "Warning: Failed to open /dev/input/event1. Trying event0...\n");
-		touch = lv_evdev_create(LV_INDEV_TYPE_POINTER, "/dev/input/event0");
+		touch = fb_is_slcd32 ? slcd32_touch_create("/dev/input/event0")
+							 : lv_evdev_create(LV_INDEV_TYPE_POINTER, "/dev/input/event0");
 		if (touch) {
 			snprintf(fb_touch_node, sizeof(fb_touch_node), "%s", "/dev/input/event0");
 		}

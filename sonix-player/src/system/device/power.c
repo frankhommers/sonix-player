@@ -1141,9 +1141,18 @@ static void suspend_to_ram(void) {
 		audio_start_output_reinit_after_resume();
 		return;
 	}
+	if (display_is_slcd32()) {
+		display_set_blanked(true);
+		screen_power(false);
+	}
 	fputs("mem", f);
 	int rc = fclose(f);
 	int write_errno = errno;
+	if (display_is_slcd32()) {
+		screen_power(true);
+		usleep(SCREEN_ON_SETTLE_US);
+		display_set_blanked(false);
+	}
 	// Back on before the settle window starts: whatever the module reports as
 	// it comes up falls inside the window and is ignored.
 	headset_suspend_finish();
@@ -1500,8 +1509,18 @@ void power_screen_off(void) {
 
 	set_indevs_enabled(false); // no touch events into LVGL while the panel is down
 	fade_to(BRIGHTNESS_MIN);   // smooth dim down
-	display_set_blanked(true);
-	screen_power(false);
+	if (display_is_slcd32()) {
+		// On HiBy R3 Gen 1, writing 0 to pwm-backlight.0 turns the panel dark
+		// cleanly without resetting the touch controller; FB_BLANK_POWERDOWN is
+		// reserved for actual suspend-to-RAM (matching tierce-cf).
+		if (g_cfg.brightness_path) {
+			write_long_to_file(g_cfg.brightness_path, 0);
+			g_hw_brightness = 0;
+		}
+	} else {
+		display_set_blanked(true);
+		screen_power(false);
+	}
 
 	// With the panel dark, draw what the next wake should open on straight
 	// into the framebuffer. Unblanking presents whatever the framebuffer
@@ -1629,9 +1648,11 @@ void power_screen_on(void) {
 	// draw them as they came.
 	lv_refr_now(g_disp);
 
-	screen_power(true);			 // panel, backlight and touch controller back up
-	usleep(SCREEN_ON_SETTLE_US); // let the panel + backlight finish re-initializing
-	display_set_blanked(false);
+	if (!display_is_slcd32()) {
+		screen_power(true);			 // panel, backlight and touch controller back up
+		usleep(SCREEN_ON_SETTLE_US); // let the panel + backlight finish re-initializing
+		display_set_blanked(false);
+	}
 	set_indevs_enabled(true);
 	indev_timers_set_paused(false);
 

@@ -61,6 +61,7 @@ void power_init(const power_config_t *cfg, lv_display_t *disp);
 // display-specific kick: `begin` is called right after the unblank, before
 // the wake repaint (it restores the video mode and re-arms scan-out), `end`
 // right after the repaint. Both are no-ops on the host build.
+bool display_is_slcd32(void);
 void display_set_blanked(bool blanked);
 void display_wake_begin(lv_display_t *disp);
 void display_wake_end(lv_display_t *disp);
