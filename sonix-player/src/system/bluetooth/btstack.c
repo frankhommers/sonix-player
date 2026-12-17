@@ -778,6 +778,7 @@ static const char *const MATCHES[] = {
 
 static const char *const BLUEZ4_MATCHES[] = {
 	"type='signal',sender='org.bluez',interface='org.bluez.AudioSink',member='PropertyChanged'",
+	"type='signal',sender='org.bluez',interface='org.bluez.AudioSource',member='PropertyChanged'",
 	"type='signal',sender='org.bluez',interface='org.bluez.Adapter',member='PropertyChanged'",
 	"type='signal',sender='org.bluez',interface='org.bluez.Device',member='PropertyChanged'",
 };
@@ -882,7 +883,7 @@ static bool bz4_adapter_path(dbus_conn_t *c, char *out, size_t size) {
 	return dbus_r_string(&r, out, size) && out[0] == '/';
 }
 
-static bool bz4_sink_connected(dbus_conn_t *c, const char *adapter_path, const char *mac) {
+static bool bz4_audio_connected(dbus_conn_t *c, const char *adapter_path, const char *mac, const char *iface) {
 	if (!c || !adapter_path || !adapter_path[0] || !bz4_mac_valid(mac)) {
 		return false;
 	}
@@ -896,7 +897,7 @@ static bool bz4_sink_connected(dbus_conn_t *c, const char *adapter_path, const c
 			path[i] = '_';
 		}
 	}
-	dbus_call_begin(c, BLUEZ_SERVICE, path, "org.bluez.AudioSink", "GetProperties", "");
+	dbus_call_begin(c, BLUEZ_SERVICE, path, iface, "GetProperties", "");
 	if (!dbus_call_send(c, 2500, NULL, 0)) {
 		return false;
 	}
@@ -1268,6 +1269,14 @@ bool btstack_get_powered(bool *out) {
 
 bool btstack_set_discoverable(bool on) {
 	if (btstack_is_bluez4()) {
+		if (on) {
+			const char *const dtype[] = {"bt-adapter", "--set", "DiscoverType", "BR_EDR", NULL};
+			const char *const pair[] = {"bt-adapter", "--set", "Pairable", "On", NULL};
+			const char *const tout[] = {"bt-adapter", "--set", "DiscoverableTimeout", "0", NULL};
+			(void)bz4_run_argv(dtype, 4000);
+			(void)bz4_run_argv(pair, 4000);
+			(void)bz4_run_argv(tout, 4000);
+		}
 		const char *const argv[] = {"bt-adapter", "--set", "Discoverable", on ? "On" : "Off", NULL};
 		return bz4_run_argv(argv, 4000) == 0;
 	}
@@ -1390,12 +1399,21 @@ int btstack_devices(btstack_device_t *out, int max) {
 		bool have_adapter = bz4_adapter_path(c, apath, sizeof(apath));
 
 		char found_sink[MAX_PCMS][BT_ADDR_MAX];
+		char found_src[MAX_PCMS][BT_ADDR_MAX];
 		int scount = 0;
+		int rcount = 0;
 		for (int i = 0; i < count; i++) {
-			if (out[i].connected && out[i].audio_sink && have_adapter &&
-				bz4_sink_connected(c, apath, out[i].address)) {
+			if (!out[i].connected || !have_adapter) {
+				continue;
+			}
+			if (out[i].audio_sink && bz4_audio_connected(c, apath, out[i].address, "org.bluez.AudioSink")) {
 				if (scount < MAX_PCMS) {
 					snprintf(found_sink[scount++], BT_ADDR_MAX, "%s", out[i].address);
+				}
+			}
+			if (bz4_audio_connected(c, apath, out[i].address, "org.bluez.AudioSource")) {
+				if (rcount < MAX_PCMS) {
+					snprintf(found_src[rcount++], BT_ADDR_MAX, "%s", out[i].address);
 				}
 			}
 		}
@@ -1403,6 +1421,10 @@ int btstack_devices(btstack_device_t *out, int max) {
 		pcm_count = scount;
 		for (int i = 0; i < scount; i++) {
 			snprintf(pcm_addr[i], BT_ADDR_MAX, "%.*s", BT_ADDR_MAX - 1, found_sink[i]);
+		}
+		rx_count = rcount;
+		for (int i = 0; i < rcount; i++) {
+			snprintf(rx_addr[i], BT_ADDR_MAX, "%.*s", BT_ADDR_MAX - 1, found_src[i]);
 		}
 		pthread_mutex_unlock(&lock);
 		return count;
@@ -1912,6 +1934,29 @@ bool btstack_stream_info(const char *address, bool receiving, btstack_stream_t *
 		return false;
 	}
 	memset(out, 0, sizeof(*out));
+
+	if (btstack_is_bluez4()) {
+		if (!receiving || !address || !address[0]) {
+			return false;
+		}
+		pthread_mutex_lock(&lock);
+		bool active = false;
+		for (int i = 0; i < rx_count; i++) {
+			if (strcasecmp(rx_addr[i], address) == 0) {
+				active = true;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&lock);
+		if (!active) {
+			return false;
+		}
+		snprintf(out->codec, sizeof(out->codec), "A2DP");
+		out->rate = 44100;
+		out->channels = 2;
+		out->bits = 16;
+		return true;
+	}
 
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;

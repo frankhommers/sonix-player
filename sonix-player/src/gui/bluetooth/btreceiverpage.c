@@ -252,7 +252,8 @@ static bool back_guard(void) {
 static void loaded_cb(lv_event_t *e) {
 	(void)e;
 	// The A2DP sink exists only while this page is open (bluetooth.h): a phone
-	// connects to it from here on.
+	// connects to it from here on, and bluetooth.c keeps the adapter discoverable
+	// while receiver_profile is active.
 	bluetooth_set_receiver_profile(true);
 	last_serial = (unsigned)-1;
 	// Arriving is the switch: there is nothing else this page does, so a toggle

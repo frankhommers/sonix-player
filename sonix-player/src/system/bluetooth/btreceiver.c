@@ -4,6 +4,7 @@
 
 #include "src/system/audio/audio.h"
 #include "src/system/bluetooth/bluetooth.h"
+#include "src/system/bluetooth/btstack.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
@@ -198,16 +199,46 @@ static void publish_format(const char *device, const bt_stream_t *info) {
 // the capture loop
 // ---------------------------------------------------------------------------
 
+static int open_bluez4_capture(snd_pcm_t **pcm, const char *mac) {
+	char text[256];
+	int len = snprintf(text, sizeof(text),
+					   "pcm.bluez4_rx { type plug slave.pcm { type bluetooth device \"%s\" profile \"auto\" } }", mac);
+	if (len < 0 || (size_t)len >= sizeof(text)) {
+		return -EINVAL;
+	}
+	int err = snd_config_update();
+	if (err < 0) {
+		return err;
+	}
+	snd_config_t *conf = NULL;
+	err = snd_config_copy(&conf, snd_config);
+	if (err < 0) {
+		return err;
+	}
+	snd_input_t *in = NULL;
+	err = snd_input_buffer_open(&in, text, len);
+	if (err >= 0) {
+		err = snd_config_load(conf, in);
+		snd_input_close(in);
+	}
+	if (err >= 0) {
+		err = snd_pcm_open_lconf(pcm, "bluez4_rx", SND_PCM_STREAM_CAPTURE, 0, conf);
+	}
+	snd_config_delete(conf);
+	return err;
+}
+
 static snd_pcm_t *open_capture(const char *mac, unsigned rate, unsigned channels, unsigned bits) {
 	char device[96];
-	snprintf(device, sizeof(device), "bluealsa:DEV=%s,PROFILE=a2dp", mac);
+	bool bz4 = btstack_is_bluez4();
+	snprintf(device, sizeof(device), bz4 ? "bluez4:DEV=%s" : "bluealsa:DEV=%s,PROFILE=a2dp", mac);
 
 	// Opened for capture, and that one argument is the whole of the direction:
 	// the bluealsa plugin picks the A2DP sink PCM for a capture stream and the
 	// source PCM for a playback one, so the same name means the headphones in
 	// one place and the phone in the other.
 	snd_pcm_t *pcm = NULL;
-	int err = snd_pcm_open(&pcm, device, SND_PCM_STREAM_CAPTURE, 0);
+	int err = bz4 ? open_bluez4_capture(&pcm, mac) : snd_pcm_open(&pcm, device, SND_PCM_STREAM_CAPTURE, 0);
 	if (err < 0) {
 		fprintf(stderr, "btreceiver: %s would not open for capture: %s\n", device, snd_strerror(err));
 		return NULL;
@@ -215,7 +246,7 @@ static snd_pcm_t *open_capture(const char *mac, unsigned rate, unsigned channels
 
 	snd_pcm_format_t format = (bits == 32) ? SND_PCM_FORMAT_S32_LE : SND_PCM_FORMAT_S16_LE;
 	err = snd_pcm_set_params(pcm, format, SND_PCM_ACCESS_RW_INTERLEAVED, (unsigned)channels, (unsigned)rate,
-							 0, // no resampling: the rate is the sender's and has to stay it
+							 bz4 ? 1 : 0, // BlueZ 4 plug adapts 44.1/48 kHz; bluealsa keeps sender rate
 							 (unsigned)capture_ms() * 1000u);
 	if (err < 0) {
 		fprintf(stderr, "btreceiver: %u Hz %u ch %u bit refused: %s\n", rate, channels, bits, snd_strerror(err));

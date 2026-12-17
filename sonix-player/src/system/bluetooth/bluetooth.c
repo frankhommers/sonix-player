@@ -2349,7 +2349,7 @@ static bool bring_stack_up(void) {
 	// on from that page brings the stack up while the page is open, and a false
 	// here would leave it invisible on the one screen where it should not be.
 	pthread_mutex_lock(&lock);
-	bool visible = g_discoverable;
+	bool visible = g_discoverable || g_receiver_profile;
 	pthread_mutex_unlock(&lock);
 	btstack_set_discoverable(visible);
 
@@ -3207,9 +3207,13 @@ static void *bluetooth_worker(void *arg) {
 				break;
 			}
 
-			case JOB_DISCOVERABLE:
-				btstack_set_discoverable(job.arg_int != 0);
+			case JOB_DISCOVERABLE: {
+				pthread_mutex_lock(&lock);
+				bool visible = g_discoverable || g_receiver_profile;
+				pthread_mutex_unlock(&lock);
+				btstack_set_discoverable(visible);
 				break;
+			}
 
 			case JOB_SET_NAME: {
 				pthread_mutex_lock(&lock);
@@ -3751,10 +3755,16 @@ void bluetooth_set_receiver_profile(bool on) {
 	pthread_mutex_lock(&lock);
 	bool changed = g_receiver_profile != on;
 	g_receiver_profile = on;
+	bool enabled = g_enabled;
+	bool visible = g_discoverable || g_receiver_profile;
 	pthread_mutex_unlock(&lock);
 	if (changed) {
 		job_t job = {.type = JOB_RECEIVER_PROFILE};
 		post_job(&job);
+		if (enabled) {
+			job_t djob = {.type = JOB_DISCOVERABLE, .arg_int = visible ? 1 : 0};
+			post_job(&djob);
+		}
 	}
 }
 
