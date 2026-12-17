@@ -1,14 +1,22 @@
 #include "clock.h"
 
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/rtc.h>
+#include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "src/system/core/config.h"
@@ -54,9 +62,15 @@
 static const char *const RTC_DEVICES[] = {"/dev/rtc0", "/dev/rtc", "/dev/misc/rtc"};
 
 // The firmware's own network clock: same binary and servers the stock player
-// uses. It is a real 168 KB ntpdate, not the busybox applet.
+// uses on R3 Pro II / R1. Devices without ntpdate (such as HiBy R3 Gen 1) use
+// the built-in SNTP client below with busybox ntpd as a fallback.
 #define NTPDATE_BIN "/usr/bin/ntpdate"
+#define NTPD_BIN "/usr/sbin/ntpd"
+#define HWCLOCK_BIN "/sbin/hwclock"
 #define NTP_SERVERS "0.pool.ntp.org time.windows.com"
+
+// Seconds between 1900-01-01 (NTP epoch) and 1970-01-01 (Unix epoch).
+#define NTP_EPOCH_OFFSET 2208988800ULL
 
 // Once every half hour is plenty: the point is to correct an RTC that has
 // wandered, not to discipline the clock continuously.
@@ -279,7 +293,10 @@ static bool write_rtc(time_t when) {
 	};
 
 	for (size_t i = 0; i < sizeof(RTC_DEVICES) / sizeof(RTC_DEVICES[0]); i++) {
-		int fd = open(RTC_DEVICES[i], O_WRONLY);
+		int fd = open(RTC_DEVICES[i], O_RDWR);
+		if (fd < 0) {
+			fd = open(RTC_DEVICES[i], O_WRONLY);
+		}
 		if (fd < 0) {
 			continue;
 		}
@@ -293,6 +310,13 @@ static bool write_rtc(time_t when) {
 			config_save();
 			return true;
 		}
+	}
+
+	if (access(HWCLOCK_BIN, X_OK) == 0 && system(HWCLOCK_BIN " -w -u >/dev/null 2>&1") == 0) {
+		printf("clock: written through via hwclock\n");
+		config_set_int("clock", "last_seen", (long)when);
+		config_save();
+		return true;
 	}
 
 	fprintf(stderr, "clock: no writable RTC; the time will be lost when the device powers off\n");
@@ -433,6 +457,133 @@ static void *zone_worker(void *unused) {
 	return NULL;
 }
 
+// Minimal SNTPv4 client (RFC 4330) over UDP/123 for firmwares that do not ship
+// ntpdate (e.g. HiBy R3 Gen 1). Sets the system clock directly on the first
+// valid server reply.
+static bool sntp_query_host(const char *host, time_t *out_sec, suseconds_t *out_usec) {
+	struct addrinfo hints;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_DGRAM;
+
+	struct addrinfo *res = NULL;
+	if (getaddrinfo(host, "123", &hints, &res) != 0 || !res) {
+		return false;
+	}
+
+	bool ok = false;
+	for (struct addrinfo *ai = res; ai && !ok; ai = ai->ai_next) {
+		int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (fd < 0) {
+			continue;
+		}
+
+		unsigned char req[48];
+		memset(req, 0, sizeof(req));
+		req[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
+
+		if (sendto(fd, req, sizeof(req), 0, ai->ai_addr, ai->ai_addrlen) == (ssize_t)sizeof(req)) {
+			struct pollfd pfd = {.fd = fd, .events = POLLIN};
+			if (poll(&pfd, 1, 2500) > 0 && (pfd.revents & POLLIN)) {
+				unsigned char resp[48];
+				ssize_t n = recv(fd, resp, sizeof(resp), 0);
+				if (n >= 48) {
+					unsigned mode = resp[0] & 0x07u;
+					unsigned stratum = resp[1];
+					uint32_t secs = ((uint32_t)resp[40] << 24) | ((uint32_t)resp[41] << 16) |
+									((uint32_t)resp[42] << 8) | (uint32_t)resp[43];
+					uint32_t frac = ((uint32_t)resp[44] << 24) | ((uint32_t)resp[45] << 16) |
+									((uint32_t)resp[46] << 8) | (uint32_t)resp[47];
+					if ((mode == 4 || mode == 5) && stratum > 0 && stratum < 16 &&
+						(uint64_t)secs >= NTP_EPOCH_OFFSET + (uint64_t)CLOCK_PLAUSIBLE_FROM) {
+						*out_sec = (time_t)((uint64_t)secs - NTP_EPOCH_OFFSET);
+						*out_usec = (suseconds_t)(((uint64_t)frac * 1000000ULL) >> 32);
+						ok = true;
+					}
+				}
+			}
+		}
+		close(fd);
+	}
+
+	freeaddrinfo(res);
+	return ok;
+}
+
+static bool sntp_sync(void) {
+	static const char *const HOSTS[] = {
+		"0.pool.ntp.org",
+		"1.pool.ntp.org",
+		"pool.ntp.org",
+		"time.cloudflare.com",
+		"time.windows.com",
+	};
+	for (size_t i = 0; i < sizeof(HOSTS) / sizeof(HOSTS[0]); i++) {
+		time_t sec = 0;
+		suseconds_t usec = 0;
+		if (sntp_query_host(HOSTS[i], &sec, &usec)) {
+			struct timeval tv = {.tv_sec = sec, .tv_usec = usec};
+			if (settimeofday(&tv, NULL) == 0) {
+				printf("clock: SNTP synced from %s\n", HOSTS[i]);
+				return true;
+			}
+			perror("clock: settimeofday (sntp)");
+			return false;
+		}
+	}
+	return false;
+}
+
+static bool ntpd_oneshot_sync(void) {
+	if (access(NTPD_BIN, X_OK) != 0) {
+		return false;
+	}
+	pid_t pid = fork();
+	if (pid < 0) {
+		return false;
+	}
+	if (pid == 0) {
+		int nul = open("/dev/null", O_RDWR);
+		if (nul >= 0) {
+			dup2(nul, STDIN_FILENO);
+			dup2(nul, STDOUT_FILENO);
+			dup2(nul, STDERR_FILENO);
+			if (nul > 2) {
+				close(nul);
+			}
+		}
+		char *argv[] = {
+			(char *)"ntpd",
+			(char *)"-q",
+			(char *)"-n",
+			(char *)"-p",
+			(char *)"0.pool.ntp.org",
+			(char *)"-p",
+			(char *)"1.pool.ntp.org",
+			(char *)"-p",
+			(char *)"pool.ntp.org",
+			NULL,
+		};
+		execv(NTPD_BIN, argv);
+		_exit(127);
+	}
+	int status = 0;
+	for (int waited = 0; waited < 10000; waited += 100) {
+		pid_t r = waitpid(pid, &status, WNOHANG);
+		if (r == pid) {
+			return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+		}
+		if (r < 0 && errno != EINTR) {
+			return false;
+		}
+		usleep(100 * 1000);
+	}
+	kill(pid, SIGKILL);
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+	return false;
+}
+
 static void *ntp_worker(void *unused) {
 	(void)unused;
 
@@ -440,19 +591,25 @@ static void *ntp_worker(void *unused) {
 	bool zone_started = auto_on && pthread_create(&zone_thread, NULL, zone_worker, NULL) == 0;
 
 	time_t before = time(NULL);
+	bool synced = false;
+	int rc = -1;
 
-	// The firmware's own binary and servers. The stock player backgrounds the
-	// command with `&` and forgets it, which is fine for a shell but leaves
-	// this thread sitting in system() for as long as ntpdate takes. Two
-	// samples a server instead of four, two seconds each at most: a server
-	// that does not answer -- time.windows.com often does not -- otherwise
-	// holds the clock back for four times the timeout.
-	int rc = system(NTPDATE_BIN " -p 2 -t 2 " NTP_SERVERS " >/dev/null 2>&1");
+	if (access(NTPDATE_BIN, X_OK) == 0) {
+		// The firmware's own binary and servers. Two samples a server instead of
+		// four, two seconds each at most: a server that does not answer otherwise
+		// holds the clock back for four times the timeout.
+		rc = system(NTPDATE_BIN " -p 2 -t 2 " NTP_SERVERS " >/dev/null 2>&1");
+		synced = (rc == 0);
+	} else {
+		synced = sntp_sync() || ntpd_oneshot_sync();
+		rc = synced ? 0 : 1;
+	}
+
 	time_t after = time(NULL);
-	bool ok = rc == 0 && after >= CLOCK_PLAUSIBLE_FROM;
+	bool ok = synced && after >= CLOCK_PLAUSIBLE_FROM;
 
 	if (ok) {
-		printf("clock: ntpdate agreed with the network (%+ld s)\n", (long)(after - before));
+		printf("clock: network time agreed (%+ld s)\n", (long)(after - before));
 
 		// The RTC is what carries this across the next power-off, and it is
 		// the thing most likely to have been wrong in the first place.
@@ -461,10 +618,11 @@ static void *ntp_worker(void *unused) {
 
 		clock_set_flag = true;
 		config_set_bool("clock", "configured", true);
+		config_set_int("clock", "last_seen", (long)after);
 		config_save();
 		notify_change(); // the status bar shows the time now, not at its next tick
 	} else {
-		printf("clock: ntpdate did not answer (%d)\n", rc);
+		printf("clock: network time did not answer (%d)\n", rc);
 	}
 
 	if (zone_started) {
@@ -483,10 +641,6 @@ static void *ntp_worker(void *unused) {
 // Starts an attempt unless one is running, or, without `force`, one was made
 // in the last half hour. True when one is running now.
 static bool network_sync_start(bool force) {
-	if (access(NTPDATE_BIN, X_OK) != 0) {
-		return false; // not this firmware
-	}
-
 	time_t now = time(NULL);
 
 	pthread_mutex_lock(&ntp_lock);
