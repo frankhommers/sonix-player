@@ -83,11 +83,31 @@ fi
 c1=""
 c2=""
 while :; do
+	# Wi-Fi OTA dev update: if a new binary was staged over SSH, promote it
+	# atomically and reset the crash-loop counter before relaunching.
+	if [ -f /tmp/sonix_player.new ]; then
+		if mv -f /tmp/sonix_player.new /tmp/sonix_player && chmod +x /tmp/sonix_player; then
+			RUN_BIN="/tmp/sonix_player"
+			c1=""
+			c2=""
+			log "promoted /tmp/sonix_player.new for live OTA reload"
+		fi
+	fi
+
 	log "starting $RUN_BIN"
 	"$RUN_BIN" >> "$LOG_FILE" 2>&1
 	rc=$?
 	now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
 	log "exited with code $rc at t=${now}s"
+
+	if [ -f /tmp/sonix_reload ]; then
+		rm -f /tmp/sonix_reload
+		c1=""
+		c2=""
+		log "reload requested via /tmp/sonix_reload"
+		sleep 1
+		continue
+	fi
 
 	if [ -d "$SD_MOUNT" ] && [ -w "$SD_MOUNT" ]; then
 		cp -f "$LOG_FILE" "$SD_MOUNT/sonix_boot.log" 2>/dev/null || true
