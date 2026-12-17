@@ -2,6 +2,7 @@
 
 #include "src/system/audio/audio.h"
 #include "src/system/audio/usbaudio.h"
+#include "src/system/bluetooth/btstack.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -122,7 +123,7 @@ void swvolume_clear_usb_gain(void) {
 
 bool swvolume_active(void) {
 	if (audio_output_is_bluetooth()) {
-		return false;
+		return btstack_is_bluez4();
 	}
 	if (!usbaudio_active()) {
 		return false;
@@ -147,7 +148,7 @@ static sw_action_t gain_now(int64_t *gain) {
 		return SW_PASS;
 	}
 
-	if (usb_gain_set) {
+	if (usb_gain_set && !audio_output_is_bluetooth()) {
 		int64_t q31 = usb_gain_q31;
 		if (q31 == 0) {
 			return SW_MUTE;

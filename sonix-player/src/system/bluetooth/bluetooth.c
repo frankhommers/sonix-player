@@ -44,14 +44,19 @@
 #define BT_FIRMWARE_DIR "/lib/firmware/bt_bcm"
 #define BT_FIRMWARE_AW "BCM4343A1_001.002.009.0122.0538.hcd" // chipvendor 0x81
 #define BT_FIRMWARE_AP "BCM4343A1_001.002.009.1010.1030.hcd" // anything else
+#define BT_FIRMWARE_R3 "/lib/firmware/BCM4343A1_001.002.009.0025.0059.hcd"
 #define BT_CHIPVENDOR "/sys/devices/platform/md_ingenic,mmc.0/mmc_host/mmc0/mmc0:0001/mmc0:0001:2/chipvendor"
 #define BT_RFKILL "/sys/class/rfkill/rfkill0/state"
 
 #define BLUETOOTHD_BIN "/usr/libexec/bluetooth/bluetoothd"
+#define BLUETOOTHD_BIN_ALT "/usr/sbin/bluetoothd"
 #define BLUEALSA_BIN "/usr/bin/bluealsa"
+#define HCICONFIG_BIN "/usr/sbin/hciconfig"
+#define SA_CONFIG_BIN "/usr/bin/sa_config"
 
 #define DBUS_DAEMON_BIN "/usr/bin/dbus-daemon"
 #define DBUS_SYSTEM_CONF "/usr/share/dbus-1/system.conf"
+#define DBUS_SYSTEM_CONF_ALT "/etc/dbus-1/system.conf"
 #define DBUS_UUIDGEN_BIN "/usr/bin/dbus-uuidgen"
 #define DBUS_MACHINE_ID "/var/lib/dbus/machine-id"
 
@@ -59,6 +64,7 @@
 // Bluetooth identity: change it and every pair of headphones on the shelf sees
 // a device it has never met, and the link keys they hold stop matching.
 #define BT_MAC_FILE "/usr/data/bt_macaddr.txt"
+#define BT_MAC_FILE_ALT "/data/bt_macaddr.txt"
 
 // What the address is derived from when that file is not there. The Wi-Fi
 // radio has one of its own, given to this unit at the factory, and it is the
@@ -614,6 +620,8 @@ static void ensure_dbus(void) {
 	// A stale pid file stops dbus-daemon from starting at all, and it is stale
 	// exactly when nothing is running -- which is what was just established.
 	unlink("/var/run/messagebus.pid");
+	mkdir("/tmp/dbus", 0755);
+	mkdir("/var/run/dbus", 0755);
 	mkdir("/var/lib/dbus", 0755);
 
 	char id[64];
@@ -625,7 +633,10 @@ static void ensure_dbus(void) {
 		run_and_wait(DBUS_UUIDGEN_BIN, argv, 4000);
 	}
 
-	char *argv[3] = {(char *)"dbus-daemon", (char *)"--config-file=" DBUS_SYSTEM_CONF, NULL};
+	const char *conf = access(DBUS_SYSTEM_CONF, R_OK) == 0 ? DBUS_SYSTEM_CONF : DBUS_SYSTEM_CONF_ALT;
+	char conf_arg[96];
+	snprintf(conf_arg, sizeof(conf_arg), "--config-file=%s", conf);
+	char *argv[3] = {(char *)"dbus-daemon", conf_arg, NULL};
 	spawn_daemon(DBUS_DAEMON_BIN, argv);
 	for (int waited = 0; waited < 3000 && !process_running("dbus-daemon"); waited += 50) {
 		sleep_ms(50);
@@ -655,7 +666,65 @@ static void wait_out_stock_bringup(void) {
 	}
 }
 
+static bool read_sa_config(const char *key, char *out, size_t size) {
+	out[0] = '\0';
+	if (access(SA_CONFIG_BIN, X_OK) != 0) {
+		return false;
+	}
+	int fds[2];
+	if (pipe(fds) != 0) {
+		return false;
+	}
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		return false;
+	}
+	if (pid == 0) {
+		dup2(fds[1], STDOUT_FILENO);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			close(devnull);
+		}
+		close(fds[0]);
+		close(fds[1]);
+		char *argv[3] = {(char *)"sa_config", (char *)key, NULL};
+		execv(SA_CONFIG_BIN, argv);
+		_exit(127);
+	}
+	close(fds[1]);
+	size_t used = 0;
+	ssize_t got;
+	while (used + 1 < size && (got = read(fds[0], out + used, size - 1 - used)) > 0) {
+		used += (size_t)got;
+	}
+	out[used] = '\0';
+	close(fds[0]);
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+	}
+	out[strcspn(out, "\r\n")] = '\0';
+	while (used > 0 && (out[used - 1] == ' ' || out[used - 1] == '\t' || out[used - 1] == '\r' || out[used - 1] == '\n')) {
+		out[--used] = '\0';
+	}
+	return out[0] != '\0';
+}
+
 static void firmware_name(char *out, size_t size) {
+	if (btstack_is_bluez4()) {
+		char patch[192];
+		if (read_sa_config("bcmpatch", patch, sizeof(patch)) && access(patch, R_OK) == 0) {
+			snprintf(out, size, "%s", patch);
+			return;
+		}
+		if (access(BT_FIRMWARE_R3, R_OK) == 0) {
+			snprintf(out, size, "%s", BT_FIRMWARE_R3);
+			return;
+		}
+	}
 	char vendor[32];
 	// 0x81 is the AW-NB372SM; anything else, and a card with no chipvendor node
 	// at all, takes the AP6212 blob -- which is the same choice the firmware's
@@ -763,27 +832,35 @@ static bool address_from_random(char *out, size_t size) {
 // would match again.
 static bool device_address(char *out, size_t size) {
 	char stored[64];
-	if (slurp(BT_MAC_FILE, stored, sizeof(stored))) {
+	if (btstack_is_bluez4() && read_sa_config("bt_addr", stored, sizeof(stored)) && address_is_shaped(stored)) {
+		snprintf(out, size, "%s", stored);
+		return true;
+	}
+	const char *mac_file = BT_MAC_FILE;
+	if (!slurp(mac_file, stored, sizeof(stored)) && access("/usr/data", W_OK) != 0) {
+		mac_file = BT_MAC_FILE_ALT;
+	}
+	if (slurp(mac_file, stored, sizeof(stored))) {
 		stored[strcspn(stored, "\r\n")] = '\0';
 		if (address_is_shaped(stored)) {
 			snprintf(out, size, "%s", stored);
 			return true;
 		}
-		fprintf(stderr, "bluetooth: the address in %s is not an address; making one\n", BT_MAC_FILE);
+		fprintf(stderr, "bluetooth: the address in %s is not an address; making one\n", mac_file);
 	} else {
-		fprintf(stderr, "bluetooth: %s is not there; making an address for this device\n", BT_MAC_FILE);
+		fprintf(stderr, "bluetooth: %s is not there; making an address for this device\n", mac_file);
 	}
 
 	if (!address_from_wifi(out, size) && !address_from_random(out, size)) {
 		return false;
 	}
 
-	int fd = open(BT_MAC_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int fd = open(mac_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {
 		// The radio still comes up; it is the next boot that will have to make
 		// the address again, and the headphones paired in between will not know
 		// this device when it does.
-		fprintf(stderr, "bluetooth: %s could not be written; %s will not survive a reboot\n", BT_MAC_FILE, out);
+		fprintf(stderr, "bluetooth: %s could not be written; %s will not survive a reboot\n", mac_file, out);
 		return true;
 	}
 	char line[32];
@@ -848,29 +925,38 @@ static bool ensure_transport(void) {
 }
 
 static bool ensure_bluetoothd(void) {
+	bool bz4 = btstack_is_bluez4();
+	const char *daemon_bin = access(BLUETOOTHD_BIN, X_OK) == 0 ? BLUETOOTHD_BIN : BLUETOOTHD_BIN_ALT;
+
 	// The firmware's agent has to go before this player's can be the default
-	// one: bluez keeps exactly one, and whichever registered first answers every
-	// pairing.
-	if (process_running("bt-agent")) {
+	// one on BlueZ 5: bluez keeps exactly one, and whichever registered first
+	// answers every pairing. On BlueZ 4 (HiBy R3 Gen 1), stock bt-agent is the
+	// pairing agent.
+	if (!bz4 && process_running("bt-agent")) {
 		fprintf(stderr, "bluetooth: stopping bt-agent; the player is the agent now\n");
 		stop_process("bt-agent");
 	}
 
+	bool started = false;
 	if (!process_running("bluetoothd")) {
-		// -E is the experimental interface and -C the SDP compatibility one. Both
-		// are what the firmware starts it with.
-		//
-		// -d only with the Bluetooth log on (btlog.h): every debug line of
-		// bluez, from the profile state machine to the AVDTP negotiation. What
-		// bluetoothd says reaches that log through syslog, which it always
-		// writes to and the log listens on -- so nothing changes about where
-		// its output goes, and with the log off it goes nowhere, as on the
-		// firmware.
-		char *argv[5] = {(char *)"bluetoothd", (char *)"-E", (char *)"-C", NULL, NULL};
-		if (btlog_enabled()) {
-			argv[3] = (char *)"-d";
+		if (bz4) {
+			char *argv[3] = {(char *)"bluetoothd", btlog_enabled() ? (char *)"-d" : NULL, NULL};
+			spawn_daemon(daemon_bin, argv);
+		} else {
+			// -E is the experimental interface and -C the SDP compatibility one. Both
+			// are what the firmware starts it with.
+			char *argv[5] = {(char *)"bluetoothd", (char *)"-E", (char *)"-C", NULL, NULL};
+			if (btlog_enabled()) {
+				argv[3] = (char *)"-d";
+			}
+			spawn_daemon(daemon_bin, argv);
 		}
-		spawn_daemon(BLUETOOTHD_BIN, argv);
+		started = true;
+	}
+
+	if (bz4 && started && access(HCICONFIG_BIN, X_OK) == 0) {
+		char *argv[4] = {(char *)"hciconfig", (char *)"hci0", (char *)"reset", NULL};
+		run_and_wait(HCICONFIG_BIN, argv, 4000);
 	}
 
 	if (!btstack_wait_service("org.bluez", WAIT_BLUETOOTHD_MS)) {
@@ -878,10 +964,21 @@ static bool ensure_bluetoothd(void) {
 		return false;
 	}
 	// The name on the bus is not the same as a controller bluez can drive: the
-	// Adapter1 interface appears on /org/bluez/hci0 only once it has one.
+	// Adapter1 (or BlueZ 4 Manager.DefaultAdapter) appears only once it has one.
 	if (!btstack_wait_adapter(WAIT_BLUETOOTHD_MS)) {
-		fprintf(stderr, "bluetooth: org.bluez is there but hci0 has no Adapter1\n");
+		fprintf(stderr, "bluetooth: org.bluez is there but hci0 has no adapter\n");
 		return false;
+	}
+
+	if (bz4) {
+		static const char *const helpers[] = {"/usr/bin/bt-agent", "/usr/bin/bt-monitor", "/usr/bin/bt-media"};
+		for (size_t i = 0; i < sizeof(helpers) / sizeof(helpers[0]); i++) {
+			const char *name = strrchr(helpers[i], '/') + 1;
+			if (!process_running(name) && access(helpers[i], X_OK) == 0) {
+				char *argv[2] = {(char *)name, NULL};
+				spawn_daemon(helpers[i], argv);
+			}
+		}
 	}
 	return true;
 }
@@ -2216,22 +2313,26 @@ static bool bring_stack_up(void) {
 	if (!ensure_bluetoothd()) {
 		return false;
 	}
-	btstack_register_agent();
-
-	if (ensure_bluealsa()) {
-		// The PCM objects that already existed were never announced to a
-		// connection that had not opened yet.
+	if (btstack_is_bluez4()) {
 		btstack_refresh_audio();
 	} else {
-		// Not a failed bring-up. The radio, bluez and the device list are all
-		// up, so the settings page works and headphones can still be paired --
-		// what cannot work is sound, because bluealsa is what carries it, and
-		// bluez refuses Device1.Connect on a sink with no audio endpoint
-		// registered. Said once and plainly, because from the outside it looks
-		// like "it connects for three seconds and drops" and the cause is a
-		// daemon that never started.
-		fprintf(stderr, "bluetooth: NO AUDIO -- bluealsa is not on the bus, so no A2DP endpoint is "
-						"registered and every headset connection will be refused\n");
+		btstack_register_agent();
+
+		if (ensure_bluealsa()) {
+			// The PCM objects that already existed were never announced to a
+			// connection that had not opened yet.
+			btstack_refresh_audio();
+		} else {
+			// Not a failed bring-up. The radio, bluez and the device list are all
+			// up, so the settings page works and headphones can still be paired --
+			// what cannot work is sound, because bluealsa is what carries it, and
+			// bluez refuses Device1.Connect on a sink with no audio endpoint
+			// registered. Said once and plainly, because from the outside it looks
+			// like "it connects for three seconds and drops" and the cause is a
+			// daemon that never started.
+			fprintf(stderr, "bluetooth: NO AUDIO -- bluealsa is not on the bus, so no A2DP endpoint is "
+							"registered and every headset connection will be refused\n");
+		}
 	}
 
 	btstack_set_powered(true);
@@ -2292,7 +2393,7 @@ static void bring_stack_down(bool deliberate) {
 	// so whatever it opens next is the jack.
 	char was_playing_on[160];
 	audio_get_output_device(was_playing_on, sizeof(was_playing_on));
-	bool was_on_bluealsa = strncmp(was_playing_on, "bluealsa", 8) == 0;
+	bool was_on_bluealsa = strncmp(was_playing_on, "bluealsa", 8) == 0 || strncmp(was_playing_on, "bluez4:", 7) == 0;
 
 	pthread_mutex_lock(&lock);
 	g_state = BT_STATE_OFF;
@@ -2308,10 +2409,11 @@ static void bring_stack_down(bool deliberate) {
 	apply_output_routing();
 
 	if (was_on_bluealsa && !audio_suspend_quiesce(1500)) {
-		fprintf(stderr, "bluetooth: the device was still busy; stopping bluealsa under it\n");
+		fprintf(stderr, "bluetooth: the device was still busy; stopping bluetooth audio under it\n");
 	}
 
-	long freed = process_rss_kb("bluealsa") + process_rss_kb("bluetoothd") + process_rss_kb("bt-agent");
+	long freed = process_rss_kb("bluealsa") + process_rss_kb("bluetoothd") + process_rss_kb("bt-agent") +
+				 process_rss_kb("bt-monitor") + process_rss_kb("bt-media");
 
 	stop_process("bluealsa");
 
@@ -2326,8 +2428,10 @@ static void bring_stack_down(bool deliberate) {
 	// leaves bluetoothd alive after Bluetooth has been switched off.
 	btstack_close();
 
-	stop_process("bluetoothd");
+	stop_process("bt-media");
+	stop_process("bt-monitor");
 	stop_process("bt-agent");
+	stop_process("bluetoothd");
 
 	if (freed > 0) {
 		fprintf(stderr, "bluetooth: daemons stopped, about %ld KB back\n", freed);
@@ -2352,13 +2456,16 @@ void bluetooth_power_down_stack(void) {
 		!process_running("brcm_patchram_plus")) {
 		return; // nothing was started: nothing to put down
 	}
-	long freed = process_rss_kb("bluealsa") + process_rss_kb("bluetoothd") + process_rss_kb("bt-agent");
+	long freed = process_rss_kb("bluealsa") + process_rss_kb("bluetoothd") + process_rss_kb("bt-agent") +
+				 process_rss_kb("bt-monitor") + process_rss_kb("bt-media");
 
 	// The same order as bring_stack_down(), minus everything that needs the bus:
 	// with the switch off there is no connection open and nothing connected.
 	stop_process("bluealsa");
-	stop_process("bluetoothd");
+	stop_process("bt-media");
+	stop_process("bt-monitor");
 	stop_process("bt-agent");
+	stop_process("bluetoothd");
 	hci_down();
 	if (stop_process("brcm_patchram_plus")) {
 		write_file(BT_RFKILL, "0");
@@ -2487,7 +2594,7 @@ static int codec_rank(const char *name) {
 // A choice made by hand on the codec page changes the link that is up and is not
 // written down, so the next connection starts from the top again.
 static void do_auto_codec(const char *mac) {
-	if (!mac || !mac[0]) {
+	if (btstack_is_bluez4() || !mac || !mac[0]) {
 		return;
 	}
 	if (strcasecmp(codec_auto_done, mac) == 0) {
@@ -2988,7 +3095,9 @@ static void *bluetooth_worker(void *arg) {
 		// disconnect and reconnect all reach them as this address changing, so
 		// nothing else has to tell them.
 		bool have_active = audio_active && active_mac[0];
-		btvolume_set_device(have_active ? active_mac : NULL);
+		if (!btstack_is_bluez4()) {
+			btvolume_set_device(have_active ? active_mac : NULL);
+		}
 		if (have_active) {
 			char active_name[BT_NAME_MAX];
 			name_for(active_mac, active_name, sizeof(active_name));
@@ -3162,7 +3271,9 @@ static void *bluetooth_worker(void *arg) {
 				fprintf(stderr, "bluetooth: the bus connection dropped; opening it again\n");
 				if (btstack_open()) {
 					btstack_set_change_cb(on_bus_change);
-					btstack_register_agent();
+					if (!btstack_is_bluez4()) {
+						btstack_register_agent();
+					}
 					btstack_refresh_audio();
 				}
 			}
@@ -3190,8 +3301,10 @@ void bluetooth_init(void) {
 	// built-in fallback rather than what the firmware's file says.
 	read_local_name();
 
-	btvolume_init();
-	btvolume_set_sync(g_volume_sync);
+	if (!btstack_is_bluez4()) {
+		btvolume_init();
+		btvolume_set_sync(g_volume_sync);
+	}
 	airpods_init();
 
 	if (pthread_create(&worker, NULL, bluetooth_worker, NULL) != 0) {
@@ -3558,6 +3671,10 @@ void bluetooth_output_pcm(char *out, int size) {
 		return;
 	}
 
+	if (btstack_is_bluez4()) {
+		snprintf(out, (size_t)size, "bluez4:DEV=%s", mac);
+		return;
+	}
 	// alsa-lib already knows what this means: /etc/alsa/conf.d/20-bluealsa.conf
 	// defines pcm.bluealsa as a `plug` around the bluealsa plugin, so the rate
 	// and format conversion the headphones need comes for free.

@@ -1,11 +1,17 @@
 #include "btstack.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "src/system/bluetooth/dbuslite.h"
 
@@ -770,6 +776,297 @@ static const char *const MATCHES[] = {
 	"type='signal',sender='org.bluealsa',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
 };
 
+static const char *const BLUEZ4_MATCHES[] = {
+	"type='signal',sender='org.bluez',interface='org.bluez.AudioSink',member='PropertyChanged'",
+	"type='signal',sender='org.bluez',interface='org.bluez.Adapter',member='PropertyChanged'",
+	"type='signal',sender='org.bluez',interface='org.bluez.Device',member='PropertyChanged'",
+};
+
+// ---------------------------------------------------------------------------
+// BlueZ 4.101 backend (HiBy R3 Gen 1)
+//
+// Stock HiBy R3 3.7 runs BlueZ 4.101 with its own bluez-tools (bt-adapter,
+// bt-device, bt-connect) and libasound_module_pcm_bluetooth.so instead of
+// BlueZ 5 ObjectManager + bluealsa. We speak to org.bluez.Manager /
+// org.bluez.AudioSink directly over dbuslite for live state, and drive
+// bt-adapter / bt-device / bt-connect via fork+exec (never a shell).
+// ---------------------------------------------------------------------------
+#define BZ4_LIST_JSON "/tmp/sonix_bt4_list.json"
+#define BZ4_SCAN_JSON "/tmp/sonix_bt4_scan.json"
+
+static pid_t bz4_scan_pid = -1;
+
+bool btstack_is_bluez4(void) {
+#ifdef HOST_BUILD
+	return false;
+#else
+	static int answer = -1;
+	if (answer < 0) {
+		answer = (access("/usr/bin/bt-adapter", X_OK) == 0 && access("/usr/bin/bluealsa", X_OK) != 0) ? 1 : 0;
+	}
+	return answer != 0;
+#endif
+}
+
+static bool bz4_mac_valid(const char *m) {
+	if (!m || strlen(m) != 17) {
+		return false;
+	}
+	for (int i = 0; i < 17; i++) {
+		if (i % 3 == 2) {
+			if (m[i] != ':') {
+				return false;
+			}
+		} else if (!isxdigit((unsigned char)m[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static int bz4_run_argv(const char *const argv[], int timeout_ms) {
+	pid_t pid = fork();
+	if (pid < 0) {
+		return -1;
+	}
+	if (pid == 0) {
+		int nul = open("/dev/null", O_RDWR);
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);
+			dup2(nul, 2);
+			if (nul > 2) {
+				close(nul);
+			}
+		}
+		execvp(argv[0], (char *const *)argv);
+		_exit(127);
+	}
+	int elapsed = 0;
+	for (;;) {
+		int status = 0;
+		pid_t r = waitpid(pid, &status, WNOHANG);
+		if (r == pid) {
+			return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+		}
+		if (r < 0) {
+			return -1;
+		}
+		if (timeout_ms > 0 && elapsed >= timeout_ms) {
+			kill(pid, SIGTERM);
+			struct timespec ts = {0, 100 * 1000 * 1000};
+			nanosleep(&ts, NULL);
+			if (waitpid(pid, &status, WNOHANG) != pid) {
+				kill(pid, SIGKILL);
+				waitpid(pid, &status, 0);
+			}
+			return -1;
+		}
+		struct timespec ts = {0, 50 * 1000 * 1000};
+		nanosleep(&ts, NULL);
+		elapsed += 50;
+	}
+}
+
+static bool bz4_adapter_path(dbus_conn_t *c, char *out, size_t size) {
+	if (!c || !out || size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	dbus_call_begin(c, BLUEZ_SERVICE, "/", "org.bluez.Manager", "DefaultAdapter", "");
+	if (!dbus_call_send(c, CALL_MS, NULL, 0)) {
+		return false;
+	}
+	dbus_reader_t r;
+	dbus_reply_reader(c, &r);
+	return dbus_r_string(&r, out, size) && out[0] == '/';
+}
+
+static bool bz4_sink_connected(dbus_conn_t *c, const char *adapter_path, const char *mac) {
+	if (!c || !adapter_path || !adapter_path[0] || !bz4_mac_valid(mac)) {
+		return false;
+	}
+	char path[OBJECT_PATH_MAX];
+	int n = snprintf(path, sizeof(path), "%s/dev_%s", adapter_path, mac);
+	if (n <= 0 || (size_t)n >= sizeof(path)) {
+		return false;
+	}
+	for (int i = n - 17; i < n; i++) {
+		if (path[i] == ':') {
+			path[i] = '_';
+		}
+	}
+	dbus_call_begin(c, BLUEZ_SERVICE, path, "org.bluez.AudioSink", "GetProperties", "");
+	if (!dbus_call_send(c, 2500, NULL, 0)) {
+		return false;
+	}
+	dbus_reader_t r;
+	dbus_reply_reader(c, &r);
+	dbus_array_iter_t props;
+	if (!dbus_r_array_begin(&r, "{sv}", &props)) {
+		return false;
+	}
+	bool up = false;
+	while (dbus_r_array_more(&r, &props)) {
+		char key[64], sig[16];
+		if (!dbus_r_string(&r, key, sizeof(key)) || !dbus_r_signature(&r, sig, sizeof(sig))) {
+			break;
+		}
+		if (strcmp(key, "State") == 0 && strcmp(sig, "s") == 0) {
+			char state[32];
+			if (dbus_r_string(&r, state, sizeof(state))) {
+				up = (strcmp(state, "connected") == 0 || strcmp(state, "playing") == 0);
+			}
+		} else if (!dbus_r_skip(&r, sig)) {
+			break;
+		}
+	}
+	return up;
+}
+
+static char *bz4_slurp(const char *path) {
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		return NULL;
+	}
+	char *buf = malloc(32768);
+	if (!buf) {
+		fclose(f);
+		return NULL;
+	}
+	size_t n = fread(buf, 1, 32767, f);
+	buf[n] = '\0';
+	fclose(f);
+	return buf;
+}
+
+static bool bz4_json_get(const char *o, const char *e, const char *key, char *out, size_t cap) {
+	char pat[40];
+	snprintf(pat, sizeof(pat), "\"%s\"", key);
+	const char *p = strstr(o, pat);
+	if (!p || p >= e) {
+		return false;
+	}
+	p += strlen(pat);
+	while (p < e && (*p == ':' || isspace((unsigned char)*p))) {
+		p++;
+	}
+	size_t n = 0;
+	if (p < e && *p == '"') {
+		p++;
+		while (p < e && *p != '"' && n + 1 < cap) {
+			if (*p == '\\' && p + 1 < e) {
+				p++;
+			}
+			out[n++] = *p++;
+		}
+	} else {
+		while (p < e && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p) && n + 1 < cap) {
+			out[n++] = *p++;
+		}
+	}
+	out[n] = '\0';
+	return true;
+}
+
+static int bz4_parse_json(const char *path, btstack_device_t *out, int count, int max) {
+	char *buf = bz4_slurp(path);
+	if (!buf) {
+		return count;
+	}
+	const char *p = buf;
+	for (;;) {
+		const char *o = strstr(p, "\"MAC\"");
+		if (!o) {
+			break;
+		}
+		const char *e = strstr(o + 5, "\"MAC\"");
+		if (!e) {
+			e = buf + strlen(buf);
+		}
+		if (count < max) {
+			char mac[32];
+			if (bz4_json_get(o, e, "MAC", mac, sizeof(mac)) && bz4_mac_valid(mac)) {
+				bool dup = false;
+				for (int i = 0; i < count; i++) {
+					if (strcasecmp(out[i].address, mac) == 0) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup) {
+					btstack_device_t *d = &out[count];
+					memset(d, 0, sizeof(*d));
+					snprintf(d->address, sizeof(d->address), "%s", mac);
+					if (!bz4_json_get(o, e, "Name", d->name, sizeof(d->name)) || !d->name[0]) {
+						snprintf(d->name, sizeof(d->name), "%s", d->address);
+					}
+					char tmp[32];
+					if (bz4_json_get(o, e, "Paired", tmp, sizeof(tmp))) {
+						d->paired = (tmp[0] == '1' || tmp[0] == 't');
+					}
+					if (bz4_json_get(o, e, "Connected", tmp, sizeof(tmp))) {
+						d->connected = (tmp[0] == '1' || tmp[0] == 't');
+					}
+					if (bz4_json_get(o, e, "Trusted", tmp, sizeof(tmp))) {
+						d->trusted = (tmp[0] == '1' || tmp[0] == 't');
+					}
+					if (bz4_json_get(o, e, "RSSI", tmp, sizeof(tmp))) {
+						d->rssi = atoi(tmp);
+					}
+					if (bz4_json_get(o, e, "Class", tmp, sizeof(tmp))) {
+						d->cod = (unsigned)strtoul(tmp, NULL, 0);
+					}
+					unsigned major = (d->cod >> 8) & 0x1fu;
+					const char *u = strstr(o, "\"UUIDs\"");
+					if (u && u < e) {
+						const char *ue = strchr(u, ']');
+						if (!ue || ue > e) {
+							ue = e;
+						}
+						size_t ul = (size_t)(ue - u);
+						char *ub = malloc(ul + 1);
+						if (ub) {
+							memcpy(ub, u, ul);
+							ub[ul] = '\0';
+							d->audio_sink = (strstr(ub, "AudioSink") != NULL || strstr(ub, UUID_A2DP_SINK) != NULL);
+							free(ub);
+						}
+						if (!d->audio_sink && ul < 16) {
+							d->audio_sink = (major == 4);
+						}
+					} else {
+						d->audio_sink = (major == 4);
+					}
+					count++;
+				}
+			}
+		}
+		p = o + 5;
+	}
+	free(buf);
+	return count;
+}
+
+static void bz4_stop_scan_proc(void) {
+	if (bz4_scan_pid > 0) {
+		const char *const stop_argv[] = {"bt-adapter", "-s", NULL};
+		bz4_run_argv(stop_argv, 2000);
+		int status = 0;
+		for (int i = 0; i < 20; i++) {
+			if (waitpid(bz4_scan_pid, &status, WNOHANG) == bz4_scan_pid) {
+				bz4_scan_pid = -1;
+				return;
+			}
+			struct timespec ts = {0, 50 * 1000 * 1000};
+			nanosleep(&ts, NULL);
+		}
+		kill(bz4_scan_pid, SIGKILL);
+		waitpid(bz4_scan_pid, &status, 0);
+		bz4_scan_pid = -1;
+	}
+}
+
 bool btstack_open(void) {
 	pthread_mutex_lock(&lock);
 	bool already = conn && dbus_alive(conn);
@@ -784,10 +1081,16 @@ bool btstack_open(void) {
 		return false;
 	}
 	dbus_set_signal_handler(c, on_signal, NULL);
-	for (size_t i = 0; i < sizeof(MATCHES) / sizeof(MATCHES[0]); i++) {
-		// A rule naming a service that is not on the bus yet is still accepted:
-		// dbus-daemon matches on the name, not on who owns it today.
-		dbus_add_match(c, MATCHES[i]);
+	if (btstack_is_bluez4()) {
+		for (size_t i = 0; i < sizeof(BLUEZ4_MATCHES) / sizeof(BLUEZ4_MATCHES[0]); i++) {
+			dbus_add_match(c, BLUEZ4_MATCHES[i]);
+		}
+	} else {
+		for (size_t i = 0; i < sizeof(MATCHES) / sizeof(MATCHES[0]); i++) {
+			// A rule naming a service that is not on the bus yet is still accepted:
+			// dbus-daemon matches on the name, not on who owns it today.
+			dbus_add_match(c, MATCHES[i]);
+		}
 	}
 
 	pthread_mutex_lock(&lock);
@@ -797,6 +1100,9 @@ bool btstack_open(void) {
 }
 
 void btstack_close(void) {
+	if (btstack_is_bluez4()) {
+		bz4_stop_scan_proc();
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	conn = NULL;
@@ -886,6 +1192,13 @@ static bool get_bool_property(const char *path, const char *interface, const cha
 }
 
 bool btstack_adapter_ready(void) {
+	if (btstack_is_bluez4()) {
+		pthread_mutex_lock(&lock);
+		dbus_conn_t *c = conn;
+		pthread_mutex_unlock(&lock);
+		char path[OBJECT_PATH_MAX];
+		return bz4_adapter_path(c, path, sizeof(path));
+	}
 	bool powered = false;
 	// Any property of Adapter1 answering means bluetoothd is up AND has the
 	// controller: the object does not carry the interface before then.
@@ -905,14 +1218,59 @@ bool btstack_wait_adapter(int timeout_ms) {
 }
 
 bool btstack_set_powered(bool on) {
+	if (btstack_is_bluez4()) {
+		const char *const argv[] = {"bt-adapter", "--set", "Powered", on ? "On" : "Off", NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	return set_bool_property(BLUEZ_ADAPTER_PATH, BLUEZ_ADAPTER_IFACE, "Powered", on);
 }
 
 bool btstack_get_powered(bool *out) {
+	if (btstack_is_bluez4()) {
+		pthread_mutex_lock(&lock);
+		dbus_conn_t *c = conn;
+		pthread_mutex_unlock(&lock);
+		char path[OBJECT_PATH_MAX];
+		if (!bz4_adapter_path(c, path, sizeof(path))) {
+			return false;
+		}
+		dbus_call_begin(c, BLUEZ_SERVICE, path, "org.bluez.Adapter", "GetProperties", "");
+		if (!dbus_call_send(c, CALL_MS, NULL, 0)) {
+			return false;
+		}
+		dbus_reader_t r;
+		dbus_reply_reader(c, &r);
+		dbus_array_iter_t props;
+		if (!dbus_r_array_begin(&r, "{sv}", &props)) {
+			return false;
+		}
+		while (dbus_r_array_more(&r, &props)) {
+			char key[64], sig[16];
+			if (!dbus_r_string(&r, key, sizeof(key)) || !dbus_r_signature(&r, sig, sizeof(sig))) {
+				break;
+			}
+			if (strcmp(key, "Powered") == 0 && strcmp(sig, "b") == 0) {
+				bool v = false;
+				if (dbus_r_bool(&r, &v)) {
+					if (out) {
+						*out = v;
+					}
+					return true;
+				}
+			} else if (!dbus_r_skip(&r, sig)) {
+				break;
+			}
+		}
+		return false;
+	}
 	return get_bool_property(BLUEZ_ADAPTER_PATH, BLUEZ_ADAPTER_IFACE, "Powered", out);
 }
 
 bool btstack_set_discoverable(bool on) {
+	if (btstack_is_bluez4()) {
+		const char *const argv[] = {"bt-adapter", "--set", "Discoverable", on ? "On" : "Off", NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	return set_bool_property(BLUEZ_ADAPTER_PATH, BLUEZ_ADAPTER_IFACE, "Discoverable", on);
 }
 
@@ -920,14 +1278,31 @@ bool btstack_set_discoverable(bool on) {
 // visibility off by itself when they run out, which from the outside looks like
 // the player disappearing in the middle of a search.
 bool btstack_set_discoverable_timeout(unsigned seconds) {
+	if (btstack_is_bluez4()) {
+		char buf[16];
+		snprintf(buf, sizeof(buf), "%u", seconds);
+		const char *const argv[] = {"bt-adapter", "--set", "DiscoverableTimeout", buf, NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	return set_u32_property(BLUEZ_ADAPTER_PATH, BLUEZ_ADAPTER_IFACE, "DiscoverableTimeout", seconds);
 }
 
 bool btstack_set_pairable(bool on) {
+	if (btstack_is_bluez4()) {
+		const char *const argv[] = {"bt-adapter", "--set", "Pairable", on ? "On" : "Off", NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	return set_bool_property(BLUEZ_ADAPTER_PATH, BLUEZ_ADAPTER_IFACE, "Pairable", on);
 }
 
 bool btstack_set_alias(const char *alias) {
+	if (btstack_is_bluez4()) {
+		if (!alias || !alias[0]) {
+			return false;
+		}
+		const char *const argv[] = {"bt-adapter", "--set", "Name", alias, NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -942,6 +1317,35 @@ bool btstack_set_alias(const char *alias) {
 }
 
 bool btstack_discovery(bool on) {
+	if (btstack_is_bluez4()) {
+		if (!on) {
+			bz4_stop_scan_proc();
+			return true;
+		}
+		bz4_stop_scan_proc();
+		unlink(BZ4_SCAN_JSON);
+		const char *const dt_argv[] = {"bt-adapter", "--set", "DiscoverType", "BR_EDR", NULL};
+		bz4_run_argv(dt_argv, 2000);
+		pid_t pid = fork();
+		if (pid < 0) {
+			return false;
+		}
+		if (pid == 0) {
+			int nul = open("/dev/null", O_RDWR);
+			if (nul >= 0) {
+				dup2(nul, 0);
+				dup2(nul, 1);
+				dup2(nul, 2);
+				if (nul > 2) {
+					close(nul);
+				}
+			}
+			execlp("bt-adapter", "bt-adapter", "-d", "-p", BZ4_SCAN_JSON, (char *)NULL);
+			_exit(127);
+		}
+		bz4_scan_pid = pid;
+		return true;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -970,6 +1374,39 @@ bool btstack_discovery(bool on) {
 // ---------------------------------------------------------------------------
 
 int btstack_devices(btstack_device_t *out, int max) {
+	if (btstack_is_bluez4()) {
+		if (!out || max <= 0) {
+			return 0;
+		}
+		const char *const list_argv[] = {"bt-device", "-l", "-p", BZ4_LIST_JSON, NULL};
+		bz4_run_argv(list_argv, 5000);
+		int count = bz4_parse_json(BZ4_LIST_JSON, out, 0, max);
+		count = bz4_parse_json(BZ4_SCAN_JSON, out, count, max);
+
+		pthread_mutex_lock(&lock);
+		dbus_conn_t *c = conn;
+		pthread_mutex_unlock(&lock);
+		char apath[OBJECT_PATH_MAX];
+		bool have_adapter = bz4_adapter_path(c, apath, sizeof(apath));
+
+		char found_sink[MAX_PCMS][BT_ADDR_MAX];
+		int scount = 0;
+		for (int i = 0; i < count; i++) {
+			if (out[i].connected && out[i].audio_sink && have_adapter &&
+				bz4_sink_connected(c, apath, out[i].address)) {
+				if (scount < MAX_PCMS) {
+					snprintf(found_sink[scount++], BT_ADDR_MAX, "%s", out[i].address);
+				}
+			}
+		}
+		pthread_mutex_lock(&lock);
+		pcm_count = scount;
+		for (int i = 0; i < scount; i++) {
+			snprintf(pcm_addr[i], BT_ADDR_MAX, "%.*s", BT_ADDR_MAX - 1, found_sink[i]);
+		}
+		pthread_mutex_unlock(&lock);
+		return count;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -1059,15 +1496,55 @@ static bool device_call(const char *address, const char *member, int timeout_ms)
 	return device_call_why(address, member, timeout_ms, NULL, 0);
 }
 
-bool btstack_pair(const char *address, int timeout_ms) { return device_call(address, "Pair", timeout_ms); }
+bool btstack_pair(const char *address, int timeout_ms) {
+	if (btstack_is_bluez4()) {
+		if (!bz4_mac_valid(address)) {
+			return false;
+		}
+		const char *const pair_argv[] = {"bt-device", "-c", address, NULL};
+		if (bz4_run_argv(pair_argv, timeout_ms > 0 ? timeout_ms : 20000) != 0) {
+			return false;
+		}
+		const char *const trust_argv[] = {"bt-device", "--set", address, "Trusted", "1", NULL};
+		bz4_run_argv(trust_argv, 4000);
+		return true;
+	}
+	return device_call(address, "Pair", timeout_ms);
+}
 
 bool btstack_connect(const char *address, int timeout_ms, char *err_out, size_t err_size) {
+	if (btstack_is_bluez4()) {
+		if (err_out && err_size) {
+			err_out[0] = '\0';
+		}
+		if (!bz4_mac_valid(address)) {
+			return false;
+		}
+		const char *const argv[] = {"bt-connect", "-c", address, NULL};
+		bool ok = bz4_run_argv(argv, timeout_ms > 0 ? timeout_ms : 15000) == 0;
+		btstack_refresh_audio();
+		return ok;
+	}
 	return device_call_why(address, "Connect", timeout_ms, err_out, err_size);
 }
 
-bool btstack_disconnect(const char *address) { return device_call(address, "Disconnect", CALL_MS); }
+bool btstack_disconnect(const char *address) {
+	if (btstack_is_bluez4()) {
+		if (!bz4_mac_valid(address)) {
+			return false;
+		}
+		const char *const argv[] = {"bt-connect", "-d", address, NULL};
+		bool ok = bz4_run_argv(argv, 6000) == 0;
+		btstack_refresh_audio();
+		return ok;
+	}
+	return device_call(address, "Disconnect", CALL_MS);
+}
 
 bool btstack_connect_a2dp(const char *address, int timeout_ms) {
+	if (btstack_is_bluez4()) {
+		return btstack_connect(address, timeout_ms, NULL, 0);
+	}
 	char path[OBJECT_PATH_MAX];
 	if (!device_path(address, path, sizeof(path))) {
 		return false;
@@ -1110,6 +1587,13 @@ bool btstack_connect_a2dp_source(const char *address, int timeout_ms) {
 }
 
 bool btstack_trust(const char *address, bool on) {
+	if (btstack_is_bluez4()) {
+		if (!bz4_mac_valid(address)) {
+			return false;
+		}
+		const char *const argv[] = {"bt-device", "--set", address, "Trusted", on ? "1" : "0", NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	char path[OBJECT_PATH_MAX];
 	if (!device_path(address, path, sizeof(path))) {
 		return false;
@@ -1118,6 +1602,13 @@ bool btstack_trust(const char *address, bool on) {
 }
 
 bool btstack_set_device_alias(const char *address, const char *alias) {
+	if (btstack_is_bluez4()) {
+		if (!bz4_mac_valid(address) || !alias) {
+			return false;
+		}
+		const char *const argv[] = {"bt-device", "--set", address, "Alias", alias, NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -1138,6 +1629,17 @@ bool btstack_set_device_alias(const char *address, const char *alias) {
 }
 
 bool btstack_remove(const char *address) {
+	if (btstack_is_bluez4()) {
+		if (!bz4_mac_valid(address)) {
+			return false;
+		}
+		const char *const disc_argv[] = {"bt-connect", "-d", address, NULL};
+		bz4_run_argv(disc_argv, 4000);
+		const char *const rm_argv[] = {"bt-device", "-r", address, NULL};
+		bool ok = bz4_run_argv(rm_argv, 5000) == 0;
+		btstack_refresh_audio();
+		return ok;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -1165,6 +1667,11 @@ bool btstack_remove(const char *address) {
 // ---------------------------------------------------------------------------
 
 void btstack_refresh_audio(void) {
+	if (btstack_is_bluez4()) {
+		btstack_device_t devs[24];
+		(void)btstack_devices(devs, 24);
+		return;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);
@@ -1226,6 +1733,41 @@ int btstack_codecs_dir(const char *address, bool receiving, char out[][BT_CODEC_
 					   size_t selected_size) {
 	if (selected && selected_size) {
 		selected[0] = '\0';
+	}
+	if (btstack_is_bluez4()) {
+		if (receiving) {
+			return 0;
+		}
+		if (selected && selected_size) {
+			FILE *f = fopen("/etc/bluetooth/audio.conf", "r");
+			if (f) {
+				char line[128];
+				while (fgets(line, sizeof(line), f)) {
+					if (strncmp(line, "DefaultCodec=", 13) == 0) {
+						char *v = line + 13;
+						v[strcspn(v, "\r\n")] = '\0';
+						snprintf(selected, selected_size, "%s", v);
+						break;
+					}
+				}
+				fclose(f);
+			}
+			if (!selected[0]) {
+				snprintf(selected, selected_size, "SBC");
+			}
+		}
+		if (!out || max <= 0) {
+			return 0;
+		}
+		static const char *const BZ4_CODECS[] = {"LDAC_HQ", "LDAC_ABR", "APTX", "AAC", "SBC"};
+		int n = (int)(sizeof(BZ4_CODECS) / sizeof(BZ4_CODECS[0]));
+		if (n > max) {
+			n = max;
+		}
+		for (int i = 0; i < n; i++) {
+			snprintf(out[i], BT_CODEC_NAME_MAX, "%s", BZ4_CODECS[i]);
+		}
+		return n;
 	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
@@ -1762,6 +2304,13 @@ bool btstack_bluealsa_version(char *out, size_t size) {
 }
 
 bool btstack_select_codec_dir(const char *address, bool receiving, const char *codec) {
+	if (btstack_is_bluez4()) {
+		if (receiving || !codec || !codec[0]) {
+			return false;
+		}
+		const char *const argv[] = {"/usr/bin/bt_codec", codec, NULL};
+		return bz4_run_argv(argv, 4000) == 0;
+	}
 	pthread_mutex_lock(&lock);
 	dbus_conn_t *c = conn;
 	pthread_mutex_unlock(&lock);

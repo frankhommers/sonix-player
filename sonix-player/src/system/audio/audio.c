@@ -412,11 +412,15 @@ static volatile bool pcm_device_open = false;
 // players.
 #define PAUSED_DEVICE_CLOSE_MS 5000
 
+static bool device_is_bluetooth_name(const char *name) {
+	return name && (strncmp(name, "bluealsa", 8) == 0 || strncmp(name, "bluez4:", 7) == 0);
+}
+
 // True when the stream is going out over Bluetooth rather than to the DAC.
 static bool output_is_bluetooth(void) {
 	char device[sizeof(output_pcm)];
 	audio_get_output_device(device, sizeof(device));
-	return strncmp(device, "bluealsa", 8) == 0;
+	return device_is_bluetooth_name(device);
 }
 
 // ...and over Bluetooth the wait is zero.
@@ -1271,6 +1275,62 @@ static void log_pcm_chain(snd_pcm_t *pcm) {
 // instead, as before.
 // ---------------------------------------------------------------------------
 
+// Opens a BlueZ 4 A2DP sink (`bluez4:DEV=AA:BB:CC:DD:EE:FF`) through stock
+// libasound_module_pcm_bluetooth.so behind a `plug` wrapper, under
+// BT_CONVERTED_PCM so pcm_is_bluetooth() and gapless checks treat it just like
+// a bluealsa handle.
+static int open_bluez4_pcm(snd_pcm_t **pcm, const char *device, int mode) {
+	const char *mac = strstr(device, "DEV=");
+	if (!mac) {
+		return -EINVAL;
+	}
+	mac += 4;
+	char addr[32];
+	size_t i = 0;
+	while (mac[i] && mac[i] != ',' && i + 1 < sizeof(addr)) {
+		addr[i] = mac[i];
+		i++;
+	}
+	addr[i] = '\0';
+	if (i < 17) {
+		return -EINVAL;
+	}
+
+	char text[256];
+	int len = snprintf(text, sizeof(text),
+					   "pcm." BT_CONVERTED_PCM
+					   " { type plug slave.pcm { type bluetooth device \"%s\" profile \"auto\" } }",
+					   addr);
+	if (len < 0 || (size_t)len >= sizeof(text)) {
+		return -EINVAL;
+	}
+
+	int err = snd_config_update();
+	if (err < 0) {
+		return err;
+	}
+	snd_config_t *conf = NULL;
+	err = snd_config_copy(&conf, snd_config);
+	if (err < 0) {
+		return err;
+	}
+	snd_input_t *in = NULL;
+	err = snd_input_buffer_open(&in, text, len);
+	if (err >= 0) {
+		err = snd_config_load(conf, in);
+		snd_input_close(in);
+	}
+	if (err >= 0) {
+		err = snd_pcm_open_lconf(pcm, BT_CONVERTED_PCM, SND_PCM_STREAM_PLAYBACK, mode, conf);
+	}
+	snd_config_delete(conf);
+	if (err >= 0) {
+		bt_converted_pcm = *pcm;
+		snprintf(bt_converted_device, sizeof(bt_converted_device), "%s", device);
+	}
+	return err;
+}
+
 // Opens `device` (a bluealsa name) behind a plug whose slave runs at `rate`,
 // under BT_CONVERTED_PCM. The plug is added to a copy of the global
 // configuration, where bluealsa's own definitions are, and the copy is dropped
@@ -1368,7 +1428,8 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	// transport over D-Bus first and answers ENODEV, EIO or ETIMEDOUT until it
 	// has -- so on Bluetooth those count as "not yet" too, since the link can
 	// need a few hundred milliseconds.
-	bool bluetooth = strncmp(device, "bluealsa", 8) == 0;
+	bool is_bluez4 = strncmp(device, "bluez4:", 7) == 0;
+	bool bluetooth = device_is_bluetooth_name(device);
 
 	// A bluealsa name is worth opening only while there is something on the
 	// other end of it. When there is not, opening it is at best two seconds of
@@ -1384,6 +1445,7 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 		audio_set_output_device(NULL);
 		snprintf(device, sizeof(device), "%s", AUDIO_DEFAULT_PCM);
 		bluetooth = false;
+		is_bluez4 = false;
 	}
 
 	// Non-blocking, over Bluetooth only. It is what lets pcm_write_bluetooth()
@@ -1408,7 +1470,7 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	// So while the radio still says there is a sink, wait for it.
 	// See open_bluetooth_at_rate().
 	unsigned convert_to = 0;
-	if (bluetooth && !config_get_int("bluetooth", "follow_track_rate", 0)) {
+	if (bluetooth && !is_bluez4 && !config_get_int("bluetooth", "follow_track_rate", 0)) {
 		unsigned sink_rate = bluetooth_sink_rate();
 		if (sink_rate > 0 && sink_rate != (unsigned)sample_rate) {
 			convert_to = sink_rate;
@@ -1421,8 +1483,9 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	int attempts = 0;
 	int budget = (bluetooth && bluetooth_audio_active()) ? 160 : 40; // eight seconds, or two
 	for (; attempts < budget; attempts++) {
-		err = convert_to ? open_bluetooth_at_rate(&pcm_handle, device, convert_to, mode)
-						 : snd_pcm_open(&pcm_handle, device, SND_PCM_STREAM_PLAYBACK, mode);
+		err = is_bluez4	   ? open_bluez4_pcm(&pcm_handle, device, mode)
+			  : convert_to ? open_bluetooth_at_rate(&pcm_handle, device, convert_to, mode)
+						   : snd_pcm_open(&pcm_handle, device, SND_PCM_STREAM_PLAYBACK, mode);
 		if (err >= 0) {
 			break;
 		}
@@ -1448,8 +1511,12 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 		// over Bluetooth. Only when the radio agrees the sink is gone: a link
 		// that is merely busy for a moment must keep its route, or one failed
 		// open would move the listener to the jack for good.
-		if (err >= 0 && bluetooth && !bluetooth_audio_active()) {
-			audio_set_output_device(NULL);
+		if (err >= 0) {
+			if (bluetooth && !bluetooth_audio_active()) {
+				audio_set_output_device(NULL);
+			}
+			bluetooth = false;
+			is_bluez4 = false;
 		}
 	}
 
@@ -1598,6 +1665,12 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	}
 
 	err = snd_pcm_hw_params(pcm_handle, hw_params);
+	if (err < 0 && is_bluez4) {
+		// BlueZ 4's libasound_module_pcm_bluetooth.so can reject aggressive
+		// period counts; retry with its default period/buffer sizing.
+		snd_pcm_hw_params_copy(hw_params, unsized);
+		err = snd_pcm_hw_params(pcm_handle, hw_params);
+	}
 
 	// Out of memory is not a refusal of the format. The driver is asking the
 	// kernel for the buffer this very moment, and after hours of reading the
@@ -1621,6 +1694,12 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 		snd_pcm_hw_params_set_periods_near(pcm_handle, hw_params, &periods, &dir);
 		snd_pcm_hw_params_set_period_size_near(pcm_handle, hw_params, &period_size, &dir);
 		err = snd_pcm_hw_params(pcm_handle, hw_params);
+	if (err < 0 && is_bluez4) {
+		// BlueZ 4's libasound_module_pcm_bluetooth.so can reject aggressive
+		// period counts; retry with its default period/buffer sizing.
+		snd_pcm_hw_params_copy(hw_params, unsized);
+		err = snd_pcm_hw_params(pcm_handle, hw_params);
+	}
 	}
 	if (err < 0) {
 		fprintf(stderr, "Audio: Cannot apply HW parameters: %s\n", snd_strerror(err));
@@ -1652,7 +1731,7 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	// a number that says nothing about the seek.
 	bt_seek_probe_cancel();
 
-	if (bluetooth) {
+	if (bluetooth && !is_bluez4) {
 		log_bluealsa_plugin();
 	}
 

@@ -55,6 +55,11 @@ typedef struct {
 // the connection
 // ---------------------------------------------------------------------------
 
+// True on legacy BlueZ 4.101 firmwares (e.g. HiBy R3 Gen 1) that ship
+// bt-adapter/bt-device/bt-connect and libasound_module_pcm_bluetooth.so
+// instead of BlueZ 5 + bluealsa.
+bool btstack_is_bluez4(void);
+
 // Opens the system bus, subscribes to what bluez and bluealsa announce, and
 // registers the player's pairing agent. Safe to call when it is already open.
 bool btstack_open(void);

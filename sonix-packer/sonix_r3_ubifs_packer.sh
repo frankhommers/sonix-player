@@ -85,6 +85,11 @@ echo "==> Extracting stock UBIFS rootfs..."
 "$UBIX" -k -o "$WORK/stage" "$WORK/orig/SYSTEM.UBI" >/dev/null
 S="$WORK/stage"
 [ -x "$S/usr/bin/hiby_player.sh" ] || { echo "Error: unexpected rootfs layout in $S" >&2; exit 1; }
+EXTRACTED_COUNT="$(find "$S" | wc -l)"
+if [ "$EXTRACTED_COUNT" -lt 3000 ]; then
+	echo "Error: ubireader_extract_files extracted only $EXTRACTED_COUNT entries (expected >= 3000); use Python 3.9+ / current ubi_reader!" >&2
+	exit 1
+fi
 
 echo "==> Installing Sonix Player + R3 resources (keeping stock HiByOS intact)..."
 install -d -m 0755 -o 0 -g 0 "$S/ui_data"
