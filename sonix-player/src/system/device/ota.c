@@ -1,3 +1,5 @@
+#define _GNU_SOURCE 1
+
 #include "ota.h"
 
 #include <ctype.h>
@@ -10,6 +12,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include "src/system/core/config.h"
 #include "src/system/core/json.h"
 #include "src/system/core/sha256.h"
 #include "src/system/core/utils.h"
@@ -48,7 +51,10 @@ static bool release_valid;
 static char *notes_text;
 
 // Set on the interface thread when a check starts.
-static char repo[128];
+static char repo[256];
+static char ota_token[192];
+static bool repo_is_custom_url;
+static bool repo_allows_http;
 static char stem[64];
 
 static unsigned char chunk[64 * 1024];
@@ -206,8 +212,10 @@ static int find_asset(const json_doc_t *doc, int rel) {
 		int a = json_at(doc, assets, i);
 		char name[96], asset_state[24];
 		json_obj_str(doc, a, "name", name, sizeof(name));
+		asset_state[0] = '\0';
 		json_obj_str(doc, a, "state", asset_state, sizeof(asset_state));
-		if (strcasecmp(name, wanted) == 0 && strcmp(asset_state, "uploaded") == 0) {
+		// GitHub sets state="uploaded"; Gitea/Forgejo and static JSON feeds omit state.
+		if (strcasecmp(name, wanted) == 0 && (asset_state[0] == '\0' || strcmp(asset_state, "uploaded") == 0)) {
 			return a;
 		}
 	}
@@ -281,20 +289,81 @@ static ota_result_t pick_release(const json_doc_t *doc) {
 	release.size = json_obj_long(doc, best_asset, "size", 0);
 	json_obj_str(doc, best_asset, "browser_download_url", release.url, sizeof(release.url));
 
-	// "sha256:<64 hex>" on assets uploaded since mid-2025.
+	// "sha256:<64 hex>" on GitHub assets uploaded since mid-2025. For Gitea /
+	// Forgejo releases that omit asset digest, also accept "sha256: <64 hex>"
+	// inside the release notes.
 	char digest[80];
 	if (json_obj_str(doc, best_asset, "digest", digest, sizeof(digest)) && strncmp(digest, "sha256:", 7) == 0 &&
 		strlen(digest + 7) == 64) {
 		snprintf(release.sha256, sizeof(release.sha256), "%s", digest + 7);
+	} else if (release.notes && release.notes[0]) {
+		const char *p = release.notes;
+		while ((p = strcasestr(p, "sha256:")) != NULL) {
+			p += 7;
+			while (*p == ' ' || *p == '\t') {
+				p++;
+			}
+			int hex = 0;
+			while (hex < 64 && isxdigit((unsigned char)p[hex])) {
+				hex++;
+			}
+			if (hex == 64 && !isxdigit((unsigned char)p[64])) {
+				memcpy(release.sha256, p, 64);
+				release.sha256[64] = '\0';
+				break;
+			}
+		}
 	}
 
-	if (release.size <= 0 || strncmp(release.url, "https://", 8) != 0) {
+	bool url_ok = strncmp(release.url, "https://", 8) == 0 ||
+				  (repo_allows_http && strncmp(release.url, "http://", 7) == 0);
+	if (release.size <= 0 || !url_ok) {
 		return OTA_CHECK_FAILED;
 	}
 	release_valid = true;
 	printf("ota: %s (%s) available, %ld bytes, sha256 %s\n", release.tag, release.name, release.size,
 		   release.sha256[0] ? release.sha256 : "not published");
 	return OTA_OK;
+}
+
+static bool build_releases_url(char *out, size_t size) {
+	if (strncmp(repo, "https://", 8) == 0 || strncmp(repo, "http://", 7) == 0) {
+		size_t rlen = strlen(repo);
+		while (rlen > 0 && repo[rlen - 1] == '/') {
+			rlen--;
+		}
+		// Direct JSON manifest URL (e.g. https://host/path/releases.json) or full API URL.
+		if ((rlen >= 5 && strcasecmp(repo + rlen - 5, ".json") == 0) || strstr(repo, "/releases") != NULL) {
+			snprintf(out, size, "%.*s", (int)rlen, repo);
+			return true;
+		}
+		// Gitea / Forgejo repository URL: https://<host>/<owner>/<repo>
+		// -> https://<host>/api/v1/repos/<owner>/<repo>/releases?limit=20
+		const char *scheme_end = strstr(repo, "://");
+		const char *path_start = scheme_end ? strchr(scheme_end + 3, '/') : NULL;
+		if (!path_start || path_start[1] == '\0') {
+			return false;
+		}
+		size_t origin_len = (size_t)(path_start - repo);
+		size_t path_len = rlen - origin_len;
+		if (path_len >= 4 && strcasecmp(path_start + path_len - 4, ".git") == 0) {
+			path_len -= 4;
+		}
+		snprintf(out, size, "%.*s/api/v1/repos%.*s/releases?limit=20", (int)origin_len, repo, (int)path_len, path_start);
+		return true;
+	}
+	snprintf(out, size, "https://api.github.com/repos/%s/releases?per_page=20", repo);
+	return true;
+}
+
+static void build_auth_header(char *out, size_t size) {
+	if (!ota_token[0]) {
+		out[0] = '\0';
+		return;
+	}
+	// Gitea/Forgejo uses "Authorization: token <tok>"; GitHub accepts both
+	// "Bearer" and "token".
+	snprintf(out, size, "Authorization: %s %s\r\n", repo_is_custom_url ? "token" : "Bearer", ota_token);
 }
 
 static ota_result_t do_check(void) {
@@ -307,14 +376,25 @@ static ota_result_t do_check(void) {
 		return OTA_NO_MODEL;
 	}
 
-	char url[256];
-	snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases?per_page=20", repo);
+	char url[384];
+	if (!build_releases_url(url, sizeof(url))) {
+		return OTA_CHECK_FAILED;
+	}
 	printf("ota: checking %s, installed '%s', file %s.upt\n", url, ota_installed_version(), stem);
+
+	char auth[256];
+	build_auth_header(auth, sizeof(auth));
+	char hdrs[512];
+	if (repo_is_custom_url) {
+		snprintf(hdrs, sizeof(hdrs), "Accept: application/json\r\n%s", auth);
+	} else {
+		snprintf(hdrs, sizeof(hdrs), API_HEADERS "%s", auth);
+	}
 
 	char *body = NULL;
 	size_t body_len = 0;
 	int status = 0;
-	if (!http_get_ex(url, API_HEADERS, false, &body, &body_len, LIST_LIMIT, LIST_TIMEOUT_SECS, &status)) {
+	if (!http_get_ex(url, hdrs, false, &body, &body_len, LIST_LIMIT, LIST_TIMEOUT_SECS, &status)) {
 		const char *why = http_last_error();
 		printf("ota: release list not fetched (status %d%s%s)\n", status, why ? ", " : "", why ? why : "");
 		return OTA_CHECK_FAILED;
@@ -349,8 +429,17 @@ bool ota_check_start(void) {
 	}
 	release_valid = false;
 
-	const char *r = sysinfo_ota_repo();
-	snprintf(repo, sizeof(repo), "%s", r[0] ? r : DEFAULT_REPO);
+	const char *r = config_get("firmware", "ota_repo", "");
+	if (!r || !r[0]) {
+		r = sysinfo_ota_repo();
+	}
+	snprintf(repo, sizeof(repo), "%s", (r && r[0]) ? r : DEFAULT_REPO);
+	repo_is_custom_url = strncmp(repo, "https://", 8) == 0 || strncmp(repo, "http://", 7) == 0;
+	repo_allows_http = strncmp(repo, "http://", 7) == 0;
+
+	const char *tok = config_get("firmware", "ota_token", "");
+	snprintf(ota_token, sizeof(ota_token), "%s", tok ? tok : "");
+
 	const char *s = firmware_update_stem();
 	snprintf(stem, sizeof(stem), "%s", s ? s : "");
 
@@ -418,8 +507,10 @@ static ota_result_t do_download(void) {
 	http_stream_t stream;
 	memset(&stream, 0, sizeof(stream));
 	stream.fd = -1;
+	char auth[256];
+	build_auth_header(auth, sizeof(auth));
 	printf("ota: downloading %s\n", release.url);
-	if (!http_stream_open(&stream, release.url, DOWNLOAD_TIMEOUT_SECS)) {
+	if (!http_stream_open_ex(&stream, release.url, auth[0] ? auth : NULL, DOWNLOAD_TIMEOUT_SECS)) {
 		const char *why = http_last_error();
 		printf("ota: download not started%s%s\n", why ? ": " : "", why ? why : "");
 		fclose(f);
