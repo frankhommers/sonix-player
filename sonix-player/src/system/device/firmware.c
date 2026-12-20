@@ -1,6 +1,7 @@
 #include "firmware.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,18 +134,32 @@ void firmware_update_start(void) {
 	sync();
 	sleep(1);
 
-	// Two commands: erase the first block of /dev/mtd5, write "ota:kernel2"
-	// into it. That is the whole of the stock firmware's bootmode.sh, and it
-	// is what U-Boot reads to decide which kernel to start.
-	int rc = system("/usr/bin/bootmode.sh Recovery");
-	if (rc != 0) {
-		printf("firmware: bootmode.sh Recovery failed (rc=%d)\n", rc);
+	// Arm the stock recovery kernel on reboot:
+	// - R3 Pro II / R1: /usr/bin/bootmode.sh Recovery (writes "ota:kernel2" to /dev/mtd5).
+	// - HiBy R3 Gen 1 (Ingenic X1000): write "recovery\n" to /proc/jz/reset/reset.
+	if (access("/usr/bin/bootmode.sh", X_OK) == 0) {
+		int rc = system("/usr/bin/bootmode.sh Recovery");
+		if (rc != 0) {
+			printf("firmware: bootmode.sh Recovery failed (rc=%d)\n", rc);
+		}
+	} else if (access("/proc/jz/reset/reset", W_OK) == 0) {
+		int fd = open("/proc/jz/reset/reset", O_WRONLY);
+		if (fd >= 0) {
+			if (write(fd, "recovery\n", 9) != 9) {
+				perror("firmware: /proc/jz/reset/reset write");
+			}
+			close(fd);
+		} else {
+			perror("firmware: /proc/jz/reset/reset open");
+		}
+	} else {
+		printf("firmware: no known recovery trigger found on this device\n");
 	}
 
 	sync();
 	sleep(1);
 
-	rc = system("reboot");
+	int rc = system("reboot");
 	(void)rc;
 
 	// Spins here rather than returning, as the stock binary does: with recovery

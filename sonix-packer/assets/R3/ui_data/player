@@ -65,8 +65,8 @@ if [ -f "$SD_STOCK_FLAG" ]; then
 fi
 
 RUN_BIN="$SONIX_BIN"
-if [ -f "$SD_DEV_BIN" ]; then
-	log "copying dev build from $SD_DEV_BIN to /tmp/sonix_player"
+if [ -f "$SD_DEV_BIN" ] && [ "$SD_DEV_BIN" -nt "$SONIX_BIN" ]; then
+	log "copying newer dev build from $SD_DEV_BIN to /tmp/sonix_player"
 	if cp -f "$SD_DEV_BIN" /tmp/sonix_player && chmod +x /tmp/sonix_player; then
 		RUN_BIN="/tmp/sonix_player"
 	fi

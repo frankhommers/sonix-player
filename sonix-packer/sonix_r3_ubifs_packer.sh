@@ -120,13 +120,15 @@ cp -a "$SHARED_RES/gui/." "$SONIX_RES/gui/"
 install -m 0644 -o 0 -g 0 "$R3_ASSETS/usr/resource/sonix/components/system-info.json" "$SONIX_RES/components/system-info.json"
 
 BUILD_STAMP="$(date -u +%Y%m%d%H%M)"
-python3 - "$SONIX_RES/components/system-info.json" "$BUILD_STAMP" <<'EOF'
+python3 - "$SONIX_RES/components/system-info.json" "$BUILD_STAMP" "${OS_VERSION:-}" <<'EOF'
 import json, sys
-p, stamp = sys.argv[1], sys.argv[2]
+p, stamp, os_ver = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(p, "r", encoding="utf-8") as f:
     data = json.load(f)
 assert data.get("device-name") == "HiBy R3", f"unexpected device-name: {data.get('device-name')}"
 data["build_version"] = stamp
+if os_ver:
+    data["OS_version"] = os_ver
 with open(p, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=4)
     f.write("\n")
