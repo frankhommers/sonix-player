@@ -423,11 +423,68 @@ static void *check_thread(void *unused) {
 	return NULL;
 }
 
+// One-shot import of [firmware] ota_repo / ota_token from <sd_root>/sonix_ota.ini
+// into device config so users on devices without shell access can configure a
+// private Gitea/Forgejo OTA source without leaving credentials on the SD card.
+static void import_sd_ota_config(void) {
+	const char *root = storage_sd_root();
+	if (!root || !*root) {
+		return;
+	}
+	char path[540];
+	snprintf(path, sizeof(path), "%s/sonix_ota.ini", root);
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		return;
+	}
+	bool changed = false;
+	char line[320];
+	while (fgets(line, sizeof(line), f)) {
+		char *p = line;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		if (*p == '\0' || *p == '#' || *p == ';' || *p == '[' || *p == '\r' || *p == '\n') {
+			continue;
+		}
+		char *eq = strchr(p, '=');
+		if (!eq) {
+			continue;
+		}
+		*eq = '\0';
+		char *key = p;
+		char *kend = eq;
+		while (kend > key && (kend[-1] == ' ' || kend[-1] == '\t')) {
+			*--kend = '\0';
+		}
+		char *val = eq + 1;
+		while (*val == ' ' || *val == '\t') {
+			val++;
+		}
+		val[strcspn(val, "\r\n")] = '\0';
+		size_t vlen = strlen(val);
+		while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+			val[--vlen] = '\0';
+		}
+		if (strcmp(key, "ota_repo") == 0 || strcmp(key, "ota_token") == 0) {
+			config_set("firmware", key, val);
+			changed = true;
+		}
+	}
+	fclose(f);
+	if (changed) {
+		config_save();
+		unlink(path);
+		printf("ota: imported OTA settings from %s and removed the file\n", path);
+	}
+}
+
 bool ota_check_start(void) {
 	if (!begin(OTA_CHECKING)) {
 		return false;
 	}
 	release_valid = false;
+	import_sd_ota_config();
 
 	const char *r = config_get("firmware", "ota_repo", "");
 	if (!r || !r[0]) {
